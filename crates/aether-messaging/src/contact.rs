@@ -383,6 +383,33 @@ impl ContactBook {
         display_name: Option<&str>,
         greeting: Option<&str>,
     ) -> Result<ContactFrame> {
+        self.request_with_conversation(
+            local_peer_id,
+            peer_id,
+            display_name,
+            greeting,
+            Uuid::now_v7(),
+        )
+    }
+
+    /// Like [`Self::request`], seeding a fresh/declined
+    /// entry with the caller's local conversation row id
+    /// so the agreed id equals the local row by
+    /// construction (no X/Y split). Existing pending or
+    /// accepted entries keep their agreed id.
+    pub fn request_with_conversation(
+        &mut self,
+        local_peer_id: &str,
+        peer_id: &str,
+        display_name: Option<&str>,
+        greeting: Option<&str>,
+        conversation_id: Uuid,
+    ) -> Result<ContactFrame> {
+        if conversation_id.is_nil() {
+            return Err(MessagingError::Invalid(
+                "conversation id must not be nil".into(),
+            ));
+        }
         if peer_id.is_empty() || peer_id == local_peer_id {
             return Err(MessagingError::Invalid(
                 "cannot request contact with ourselves or an empty peer id".into(),
@@ -418,7 +445,7 @@ impl ContactBook {
             peer_id: peer_id.to_string(),
             state: ContactState::PendingOutgoing,
             request_id: Uuid::now_v7(),
-            conversation_id: Uuid::now_v7(),
+            conversation_id,
             display_name: None,
             greeting: None,
             updated_millis: now_millis(),

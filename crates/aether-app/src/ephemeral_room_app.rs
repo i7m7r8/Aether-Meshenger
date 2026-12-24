@@ -887,44 +887,48 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
             .cloned()
             .collect::<Vec<_>>()
     });
-    // Self-repair pass, before building rows and holding no
-    // lock: `surface_room_redeem_request` locks the contact
-    // book, notifies and queues its own repaint through the
-    // event loop (never inline), so this cannot recurse.
-    for record in &records {
-        let Some(peer) = record.redeemed_by.as_deref() else {
-            continue;
-        };
-        let contact_entry = redeemer_contact_entry(state, peer, record.created_millis);
-        let contact_state = contact_entry.map(|(contact_state, _)| contact_state);
-        if !room_repair_needed(
-            record.state,
-            Some(peer),
-            contact_state,
-            record.created_millis,
-            contact_entry.map(|(_, updated_millis)| updated_millis),
-        ) {
-            continue;
-        }
+    // Self-repair pass off the UI thread, once per boot:
+    // surfacing locks the contact book, persists and
+    // notifies — none of that may run inside a repaint
+    // (accept-freeze). The surface queues its own
+    // repaint, so the Accept button lands next drain.
+    static ROOM_REPAIR_CLAIMED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    if !ROOM_REPAIR_CLAIMED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let repair_records = records.clone();
         if let Some(state_arc) = state.arc_self() {
-            warn!(
-                "ephemeral room {} redeemed by {peer} but contact book is {}; surfacing Accept",
-                record.pseudonym,
-                book_state_label(contact_state)
-            );
-            crate::contact_presence::surface_room_redeem_request(
-                &state_arc,
-                Some(&app.as_weak()),
-                peer,
-                &record.pseudonym,
-                record.created_millis,
-            );
-        } else {
-            warn!(
-                "ephemeral room {} redeemed by {peer} but contact book is {} and no owning Arc; Accept surface deferred",
-                record.pseudonym,
-                book_state_label(contact_state)
-            );
+            let weak = app.as_weak();
+            std::thread::spawn(move || {
+                for record in &repair_records {
+                    let Some(peer) = record.redeemed_by.as_deref() else {
+                        continue;
+                    };
+                    let contact_entry =
+                        redeemer_contact_entry(&state_arc, peer, record.created_millis);
+                    let contact_state = contact_entry.map(|(contact_state, _)| contact_state);
+                    if !room_repair_needed(
+                        record.state,
+                        Some(peer),
+                        contact_state,
+                        record.created_millis,
+                        contact_entry.map(|(_, updated_millis)| updated_millis),
+                    ) {
+                        continue;
+                    }
+                    warn!(
+                        "ephemeral room {} redeemed by {peer} but contact book is {}; surfacing Accept",
+                        record.pseudonym,
+                        book_state_label(contact_state)
+                    );
+                    crate::contact_presence::surface_room_redeem_request(
+                        &state_arc,
+                        Some(&weak),
+                        peer,
+                        &record.pseudonym,
+                        record.created_millis,
+                    );
+                }
+            });
         }
     }
     let items: Vec<EphemeralRoomItem> = records

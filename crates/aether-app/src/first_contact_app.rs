@@ -270,6 +270,10 @@ pub(crate) struct FirstContactState {
     inbox_last_invalid: AtomicU64,
     inbox_last_timed_out: AtomicU64,
     inbox_last_drop_code: AtomicU64,
+    /// Per-code drop totals (index = drop code): the
+    /// last-code slot alone is overwritten within one
+    /// poll, so screenshots could not prove the hop.
+    inbox_drop_counts: [AtomicU64; 24],
     inbox_last_drop_millis: AtomicU64,
     /// Routine poll outcome code (see `poll_outcome_code`).
     inbox_last_outcome: AtomicU64,
@@ -366,6 +370,9 @@ fn global_fc() -> &'static FirstContactState {
 /// 22 legacy processed heal (pre-v2 permanent record with
 /// no exact binding re-ingested once to surface it).
 fn note_inbox_drop(fc: &FirstContactState, code: u64) {
+    if let Some(count) = fc.inbox_drop_counts.get(code as usize) {
+        count.fetch_add(1, Ordering::SeqCst);
+    }
     fc.inbox_last_drop_code.store(code, Ordering::SeqCst);
     fc.inbox_last_drop_millis
         .store(now_millis(), Ordering::SeqCst);
@@ -437,6 +444,23 @@ fn ledger_age_millis(stamp_millis: u64, now_millis: u64) -> i64 {
 /// own counts (never overwriting the routine ones), and
 /// the last ingest drop code/age. Codes/numbers only — no
 /// peer ids, no new UI strings.
+fn drop_counts_token(fc: &FirstContactState) -> String {
+    let parts: Vec<String> = fc
+        .inbox_drop_counts
+        .iter()
+        .enumerate()
+        .filter_map(|(code, count)| {
+            let count = count.load(Ordering::SeqCst);
+            (count > 0).then(|| format!("{code}:{count}"))
+        })
+        .collect();
+    if parts.is_empty() {
+        "-".to_string()
+    } else {
+        parts.join(",")
+    }
+}
+
 pub(crate) fn inbox_poll_ledger_line() -> String {
     let fc = global_fc();
     let now = now_millis();
@@ -444,7 +468,7 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
     let archive_finished = fc.archive_last_poll_finished_millis.load(Ordering::SeqCst);
     let drop = fc.inbox_last_drop_millis.load(Ordering::SeqCst);
     format!(
-        "inbox_poll age_ms={} outcome={} finished_ms={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={}",
+        "inbox_poll age_ms={} outcome={} finished_ms={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={}",
         ledger_age_millis(finished, now),
         poll_outcome_name(fc.inbox_last_outcome.load(Ordering::SeqCst)),
         finished,
@@ -467,6 +491,7 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
         fc.inbox_skip_backoff_total.load(Ordering::SeqCst),
         fc.inbox_skip_cap_total.load(Ordering::SeqCst),
         fc.inbox_last_admit_discard_code.load(Ordering::SeqCst),
+        drop_counts_token(fc),
     )
 }
 
@@ -2123,8 +2148,15 @@ fn prelim_membership_fetch_due(last_attempt_millis: Option<u64>, now_millis: u64
 /// not make `DEPOSIT_PUT_FAILED` ("deposit not stored on
 /// DHT") true — the stored copy still awaits its
 /// Respond. Only a never-stored deposit is `PUT_FAILED`.
-fn republish_failure_stage(last_published_millis: u64) -> SessionBlocker {
-    if last_published_millis > 0 {
+fn republish_failure_stage(
+    last_published_millis: u64,
+    expires_millis: u64,
+    now: u64,
+) -> SessionBlocker {
+    if last_published_millis > 0
+        && now < expires_millis
+        && now.saturating_sub(last_published_millis) < DEPOSIT_SUPPRESS_MILLIS
+    {
         SessionBlocker::DepositWaitingResponse
     } else {
         SessionBlocker::DepositPutFailed
@@ -3183,7 +3215,11 @@ async fn fetch_device_announcements(
 ) {
     // Cap + rotate: 64 devices x 20s scan starved the
     // phase; 8 per round, cursor advances each round.
-    static ANNOUNCE_CURSOR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    // Per-owner cursor: one global cursor parity-locked
+    // interleaved identities (half the devices of each
+    // were never fetched).
+    static ANNOUNCE_CURSORS: std::sync::Mutex<std::collections::HashMap<String, usize>> =
+        std::sync::Mutex::new(std::collections::HashMap::new());
     let eligible: Vec<_> = membership
         .devices
         .iter()
@@ -3196,7 +3232,16 @@ async fn fetch_device_announcements(
     let start = if eligible.is_empty() {
         0
     } else {
-        ANNOUNCE_CURSOR.fetch_add(8, std::sync::atomic::Ordering::Relaxed) % eligible.len()
+        let mut cursors = ANNOUNCE_CURSORS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cursors.len() >= 512 && !cursors.contains_key(peer_id) {
+            cursors.clear();
+        }
+        let cursor = cursors.entry(peer_id.to_string()).or_insert(0);
+        let start = *cursor % eligible.len();
+        *cursor = cursor.wrapping_add(8);
+        start
     };
     for device in eligible
         .iter()
@@ -3809,7 +3854,11 @@ async fn drive_pending_deposits(
             session_blocker_app::record_deposit_for_device(
                 &deposit.peer_id,
                 target == deposit.peer_id,
-                republish_failure_stage(deposit.last_published_millis),
+                republish_failure_stage(
+                    deposit.last_published_millis,
+                    deposit.expires_millis,
+                    now_millis(),
+                ),
             );
             warn!(
                 "first-contact deposit for {} stored nowhere in {} slots{}; fast republish backoff (failure {})",
@@ -4357,6 +4406,8 @@ async fn create_deposit(
     // Verified invite bundle: seal to it directly, no DHT
     // identity-record fetch (the record may not have
     // propagated, or its slots may be squatted).
+    let is_primary = device_id == peer_id;
+    let mut adopted_endpoint: Option<String> = None;
     let invite_bundle = held_verified_invite_bundle(fc, device_id, fingerprint, now);
     let target = if let Some(bundle) = invite_bundle {
         if let Ok(mut attempts) = fc.create_attempts.lock() {
@@ -4444,7 +4495,22 @@ async fn create_deposit(
                             "first-contact mismatched-endpoint identity for {peer_id} rejected: {e}"
                         );
                     }
-                    held_fallback(SessionBlocker::RecordInvalid, &why)
+                    match held_fallback(SessionBlocker::RecordInvalid, &why) {
+                        Some(target) => Some(target),
+                        // No held identity: adopt the verified
+                        // rotated endpoint and seal to its
+                        // bundle, rekeying the deposit below.
+                        // Guards: parseable, not self, not
+                        // blocked.
+                        None if record.endpoint_id.parse::<iroh::EndpointId>().is_ok()
+                            && record.endpoint_id != state.local_peer_id
+                            && !is_blocked(state, &record.endpoint_id) =>
+                        {
+                            adopted_endpoint = Some(record.endpoint_id.clone());
+                            Some(DepositSealTarget::Bundle(record.bundle))
+                        }
+                        None => None,
+                    }
                 }
             }
             Ok(IdentityRecordFetch::NotFound) => {
@@ -4474,11 +4540,15 @@ async fn create_deposit(
         };
         target
     };
+    let device_id: &str = adopted_endpoint.as_deref().unwrap_or(device_id);
+    if adopted_endpoint.is_some() && deposit_pending(fc, device_id) {
+        return;
+    }
     if let Err(e) = note_peer_identity(state, device_id, target.identity()) {
         warn!("first-contact identity for {peer_id} rejected: {e}");
         session_blocker_app::record_deposit_for_device(
             peer_id,
-            device_id == peer_id,
+            is_primary,
             SessionBlocker::DepositSealFailed,
         );
         return;
@@ -4502,7 +4572,7 @@ async fn create_deposit(
                     warn!("first-contact prekey encapsulation for {peer_id} failed: {e}");
                     session_blocker_app::record_deposit_for_device(
                         peer_id,
-                        device_id == peer_id,
+                        is_primary,
                         SessionBlocker::DepositSealFailed,
                     );
                     return;
@@ -4518,7 +4588,7 @@ async fn create_deposit(
                 warn!("first-contact peer KEM key malformed for {peer_id}: {e}");
                 session_blocker_app::record_deposit_for_device(
                     peer_id,
-                    device_id == peer_id,
+                    is_primary,
                     SessionBlocker::DepositSealFailed,
                 );
                 return;
@@ -4532,7 +4602,7 @@ async fn create_deposit(
                 warn!("first-contact peer signing key malformed for {peer_id}: {e}");
                 session_blocker_app::record_deposit_for_device(
                     peer_id,
-                    device_id == peer_id,
+                    is_primary,
                     SessionBlocker::DepositSealFailed,
                 );
                 return;
@@ -4611,7 +4681,7 @@ async fn create_deposit(
         warn!("first-contact deposit for {peer_id} not sealable: {e}");
         session_blocker_app::record_deposit_for_device(
             peer_id,
-            device_id == peer_id,
+            is_primary,
             SessionBlocker::DepositSealFailed,
         );
         return;
@@ -4644,7 +4714,7 @@ async fn create_deposit(
                 warn!("first-contact handshake initiation for {peer_id} failed: {e}");
                 session_blocker_app::record_deposit_for_device(
                     peer_id,
-                    device_id == peer_id,
+                    is_primary,
                     SessionBlocker::DepositSealFailed,
                 );
                 return;
@@ -4681,7 +4751,7 @@ async fn create_deposit(
                 warn!("first-contact deposit seal for {peer_id} failed: {e}");
                 session_blocker_app::record_deposit_for_device(
                     peer_id,
-                    device_id == peer_id,
+                    is_primary,
                     SessionBlocker::DepositSealFailed,
                 );
                 return;
@@ -4728,7 +4798,7 @@ async fn create_deposit(
     // put never overwrites the primary's WAITING stage.
     session_blocker_app::record_deposit_for_device(
         peer_id,
-        device_id == peer_id,
+        is_primary,
         SessionBlocker::DepositPublishing,
     );
     let deposit_id_hex = hex_encode(&sealed.deposit_id);
@@ -4752,7 +4822,7 @@ async fn create_deposit(
         }
         session_blocker_app::record_deposit_for_device(
             peer_id,
-            device_id == peer_id,
+            is_primary,
             SessionBlocker::DepositWaitingResponse,
         );
         wake_peer(state, device_id);
@@ -4764,7 +4834,7 @@ async fn create_deposit(
         }
         session_blocker_app::record_deposit_for_device(
             peer_id,
-            device_id == peer_id,
+            is_primary,
             outcome.degraded_stage(),
         );
         warn!(
@@ -4777,7 +4847,7 @@ async fn create_deposit(
     } else {
         session_blocker_app::record_deposit_for_device(
             peer_id,
-            device_id == peer_id,
+            is_primary,
             SessionBlocker::DepositPutFailed,
         );
         warn!(
@@ -8543,10 +8613,17 @@ mod tests {
 
     #[test]
     fn republish_failure_after_store_stays_waiting_response() {
-        assert_eq!(republish_failure_stage(0), SessionBlocker::DepositPutFailed);
         assert_eq!(
-            republish_failure_stage(1_000_000),
+            republish_failure_stage(0, u64::MAX, 1_000_000),
+            SessionBlocker::DepositPutFailed
+        );
+        assert_eq!(
+            republish_failure_stage(1_000_000, u64::MAX, 1_000_000),
             SessionBlocker::DepositWaitingResponse
+        );
+        assert_eq!(
+            republish_failure_stage(1_000_000, u64::MAX, 1_000_000 + DEPOSIT_SUPPRESS_MILLIS),
+            SessionBlocker::DepositPutFailed
         );
     }
 
@@ -8706,6 +8783,7 @@ mod tests {
     /// (drop 19), and a legacy unbound keeper all stay
     /// unshielded so poll re-ingests and surfaces.
     #[test]
+    #[expect(clippy::too_many_lines)] // exhaustive source matrix
     fn pending_sources_own_glare_and_respond_sources_including_confirmed() {
         let exact = uuid::Uuid::from_u128(7);
         let stale = uuid::Uuid::from_u128(9);

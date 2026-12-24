@@ -639,6 +639,13 @@ fn age_label(age_ms: u64, bn: bool) -> String {
         } else {
             format!("{minutes} min ago")
         }
+    } else if seconds >= 86_400 {
+        let days = seconds / 86_400;
+        if bn {
+            format!("{} দিন আগে", crate::ui_error_app::format_number(true, days))
+        } else {
+            format!("{days}d ago")
+        }
     } else {
         let hours = seconds / 3_600;
         if bn {
@@ -728,6 +735,8 @@ fn select(
 /// claiming "publishing" hours later is false. Matches the
 /// 30 min suppression window in `first_contact_app`.
 const PUBLISHING_STALE_MILLIS: u64 = 30 * 60 * 1_000;
+/// Deposit TTL: WAITING past this is no longer true.
+const WAITING_EXPIRY_MILLIS: u64 = 7 * 24 * 60 * 60 * 1_000;
 
 /// Derive the deposit stage from facts the chip can
 /// observe right now. A recorded stage is an exact
@@ -775,7 +784,9 @@ fn derive_deposit(
     };
     if let Some(recorded) = recorded {
         let stage = recorded.blocker;
-        if stage == B::DepositWaitingResponse {
+        if stage == B::DepositWaitingResponse
+            && now.saturating_sub(recorded.at) < WAITING_EXPIRY_MILLIS
+        {
             return Some(Derived::Recorded(recorded));
         }
         if deposit_active

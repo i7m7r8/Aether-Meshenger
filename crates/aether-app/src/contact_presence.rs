@@ -1071,16 +1071,18 @@ pub(crate) fn request_contact_with_trigger(
         .store
         .settings()
         .map_or_default(|settings| settings.display_name);
-    // Keep the conversation the app already created for
-    // this peer when the book is fresh: seed via request,
-    // then adopt the app conversation id is not possible
-    // through the core API, so the book's proposed id is
-    // the agreed one and `ensure_conversation` creates it
-    // on accept. `conversation_id` is only the local row.
-    let _ = conversation_id;
+    // Seed a fresh book entry with the app conversation
+    // row id so agreed id == local row (no X/Y split);
+    // existing entries keep their agreed id.
     let mut frame = match state.contact_book.lock() {
         Ok(mut book) => {
-            match book.request(&state.local_peer_id, peer_id, Some(&display_name), None) {
+            match book.request_with_conversation(
+                &state.local_peer_id,
+                peer_id,
+                Some(&display_name),
+                None,
+                conversation_id,
+            ) {
                 Ok(frame) => Some(frame),
                 Err(e) => {
                     warn!("request_contact for {peer_id}: could not create request frame: {e}");

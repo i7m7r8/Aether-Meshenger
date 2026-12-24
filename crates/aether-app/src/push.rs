@@ -4467,10 +4467,12 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
                 return;
             }
             match crate::send_text_to_conversation(state, conversation_id, &text) {
-                Ok(()) => info!("push: notification reply sent to {conversation_id}"),
+                Ok(()) => {
+                    info!("push: notification reply sent to {conversation_id}");
+                    crate::mark_conversation_read(state, conversation_id);
+                }
                 Err(e) => warn!("push: notification reply failed: {e}"),
             }
-            crate::mark_conversation_read(state, conversation_id);
         }
         NotificationAction::MarkRead { conversation_id } => {
             if let Ok(conversation_id) = Uuid::parse_str(&conversation_id) {
@@ -4527,11 +4529,13 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
             // run on the accept tail thread, which repaints
             // again (coalesced) when it lands — later shade
             // actions no longer queue behind the tail.
-            state
-                .push
-                .cancel_contact_request_notification(&conversation_id);
             match crate::contact_presence::accept_contact_shade(state, &peer_id) {
-                Ok(()) => info!("push: contact request from {peer_id} accepted from shade"),
+                Ok(()) => {
+                    state
+                        .push
+                        .cancel_contact_request_notification(&conversation_id);
+                    info!("push: contact request from {peer_id} accepted from shade");
+                }
                 Err(e) => warn!("push: shade accept for {peer_id} failed: {e}"),
             }
             crate::refresh_contacts_from_notification(state);
@@ -4558,11 +4562,13 @@ fn handle_notification_action(state: &Arc<AppState>, action: NotificationAction)
             // before the transition, repaint right after it;
             // own-device sync + trust-cache tail runs on its
             // own thread and repaints again when done.
-            state
-                .push
-                .cancel_contact_request_notification(&conversation_id);
             match crate::contact_presence::decline_contact_shade(state, &peer_id) {
-                Ok(()) => info!("push: contact request from {peer_id} declined from shade"),
+                Ok(()) => {
+                    state
+                        .push
+                        .cancel_contact_request_notification(&conversation_id);
+                    info!("push: contact request from {peer_id} declined from shade");
+                }
                 Err(e) => warn!("push: shade decline for {peer_id} failed: {e}"),
             }
             crate::refresh_contacts_from_notification(state);
