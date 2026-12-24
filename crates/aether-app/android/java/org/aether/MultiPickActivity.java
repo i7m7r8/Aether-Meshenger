@@ -323,7 +323,13 @@ public class MultiPickActivity extends Activity {
             int max = MediaStore.getPickImagesMaxLimit();
             if (max > 1) {
                 Intent photoPicker = new Intent(MediaStore.ACTION_PICK_IMAGES);
-                photoPicker.setType("*/*");
+                // ACTION_PICK_IMAGES rejects "*/*" (only
+                // image/*, video/* or both): it instantly
+                // cancelled/crashed the picker on device.
+                photoPicker.setType("image/*");
+                photoPicker.putExtra(
+                        Intent.EXTRA_MIME_TYPES,
+                        new String[] {"image/*", "video/*"});
                 photoPicker.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, max);
                 built.add(photoPicker);
             }

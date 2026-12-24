@@ -864,7 +864,11 @@ impl AndroidCamera {
     /// a late `onClosed` could still arrive. The bound (300 ms)
     /// keeps a device that never reports the close from stalling
     /// teardown or a retry forever.
-    fn wait_for_session_closed(&self) {
+    /// `true` only when `onClosed` actually landed and no
+    /// callback is in flight. A timeout is NOT closed: the
+    /// HAL may still deliver `onClosed` (or a frame/error
+    /// callback) afterwards.
+    fn wait_for_session_closed(&self) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
         loop {
             let closed = self
@@ -873,10 +877,10 @@ impl AndroidCamera {
                 .lock()
                 .is_ok_and(|state| state.is_closed());
             if closed && self.shared.in_flight.load(Ordering::SeqCst) == 0 {
-                return;
+                return true;
             }
             if std::time::Instant::now() >= deadline {
-                return;
+                return false;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
@@ -907,14 +911,15 @@ impl AndroidCamera {
                 self.session = ptr::null_mut();
             }
         }
-        if had_session {
-            self.wait_for_session_closed();
-        }
-        if self.shared.in_flight.load(Ordering::SeqCst) > 0 {
-            // A callback is still executing after the bounded
-            // wait. Freeing the request/device/reader under
-            // it would be use-after-free; leak them instead
-            // (bounded, once) and poison this camera.
+        let session_closed = !had_session || self.wait_for_session_closed();
+        if !session_closed || self.shared.in_flight.load(Ordering::SeqCst) > 0 {
+            // Close timed out (onClosed never landed) or a
+            // callback is still executing after the bounded
+            // wait: a late callback may still reference the
+            // request/device/reader. Freeing them would be
+            // use-after-free (the camera crash on reopen);
+            // leak them instead (bounded, once) and poison
+            // this camera so it is never restarted.
             self.poisoned = true;
             self.request = ptr::null_mut();
             self.output_target = ptr::null_mut();

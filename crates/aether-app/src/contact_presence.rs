@@ -124,16 +124,28 @@ pub fn load_presence_tracker(store: &aether_store::Store, data_dir: &Path) -> Pr
     )
 }
 
+/// Serialises contact-book saves: the book lock is released
+/// before the encrypted-store write (clone first), so a slow
+/// write never blocks accept/decline/ingest behind the book
+/// lock — the accept freeze. This lock keeps clone+write
+/// ordered, so an older clone can never overwrite a newer
+/// save that started after it.
+static CONTACT_BOOK_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub fn save_contact_book(state: &AppState) {
     use std::sync::atomic::Ordering;
-    match state.contact_book.lock() {
+    let _save_guard = CONTACT_BOOK_SAVE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let snapshot = state.contact_book.lock().map(|book| book.clone());
+    match snapshot {
         Ok(book) => {
             if save_record(
                 &state.store,
                 &state.data_dir,
                 APP_STATE_CONTACT_BOOK,
                 LEGACY_CONTACT_BOOK_FILE,
-                &*book,
+                &book,
             ) {
                 CONTACT_BOOK_SAVE_DIRTY.store(false, Ordering::Relaxed);
             } else {
@@ -2294,6 +2306,12 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
     crate::push::on_contact_accepted(state, peer_id);
     // slice10: share our presence note with the new contact.
     share_presence_note(state, true);
+    // Deposits from this peer were gate-refused while
+    // pending; fetch them now instead of at the next
+    // cadence. Safe from any thread: the poll spawns on
+    // the app runtime, not the caller's (accept runs on
+    // UI/background threads with no runtime context).
+    crate::dht_mailbox_app::wake_poll(state);
     Ok(())
 }
 

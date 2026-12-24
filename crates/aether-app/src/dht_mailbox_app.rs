@@ -1005,9 +1005,10 @@ fn session_peers(state: &AppState) -> Vec<String> {
 /// endpoint is a silent no-op (poll cadence still covers
 /// delivery, just slower). Fire-and-forget.
 fn wake_recipient(state: &Arc<AppState>, peer_id: &str) {
+    let runtime = state.runtime.handle().clone();
     let state = state.clone();
     let peer_id = peer_id.to_string();
-    tokio::spawn(async move {
+    runtime.spawn(async move {
         match state.push.wake_peer(&peer_id, &state.local_peer_id).await {
             aether_push::WakeOutcome::Pinged => {
                 info!("dht mailbox wake ping sent to {peer_id}");
@@ -1115,7 +1116,12 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
     };
     LAST_POLL_MILLIS.store(now, Ordering::SeqCst);
     let state = state.clone();
-    tokio::spawn(async move {
+    // Spawn on the app runtime, never `tokio::spawn`:
+    // wake_poll is called from accept (UI/background
+    // threads, no runtime context — `tokio::spawn` panics
+    // there) as well as from the node task.
+    let runtime = state.runtime.handle().clone();
+    runtime.spawn(async move {
         // Held for the task's whole life; `Drop` is the
         // only `POLL_RUNNING` release (normal/panic/abort).
         let _poll_guard = poll_guard;
@@ -1188,15 +1194,14 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
 /// cancellation, so a timeout mid-round only defers work
 /// to the next due round.
 async fn fetch_incoming_bounded(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore) -> usize {
-    match tokio::time::timeout(FETCH_TIMEOUT, fetch_incoming(state, dht)).await {
-        Ok(landed) => landed,
-        Err(_) => {
-            warn!(
-                "dht mailbox fetch timed out after {}s; continuing",
-                FETCH_TIMEOUT.as_secs()
-            );
-            0
-        }
+    if let Ok(landed) = tokio::time::timeout(FETCH_TIMEOUT, fetch_incoming(state, dht)).await {
+        landed
+    } else {
+        warn!(
+            "dht mailbox fetch timed out after {}s; continuing",
+            FETCH_TIMEOUT.as_secs()
+        );
+        0
     }
 }
 
@@ -1727,132 +1732,157 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
             *slot = Some(payload_outcome);
         }
     }
-    // Media downloads ran concurrently with the payload
-    // fetches above; collect their spool outcomes.
-    while let Some(joined) = media_fetches.join_next().await {
-        if let Ok((action_index, downloaded)) = joined
-            && let Some(SlotAction::Media(_, slot)) = actions.get_mut(action_index)
-        {
-            *slot = Some(downloaded);
-        }
-    }
-    // Phase 2b: serial ingest in slot order.
-    for action in actions {
-        match action {
-            SlotAction::Media(hit, downloaded) => {
-                // A duplicate deposit of an id that landed
-                // earlier in this same round: ack, and
-                // drop any spool downloaded for it.
-                if inbox.contains(hit.manifest.message_id) {
-                    if let Some(Ok(spool_path)) = &downloaded {
-                        let _ = std::fs::remove_file(spool_path);
-                    }
-                    spawn_ack(
-                        dht.clone(),
-                        hit.secret,
-                        hit.peer.clone(),
-                        state.local_peer_id.clone(),
-                        hit.epoch,
-                        hit.slot,
-                        hit.manifest.message_id,
-                        now,
-                    );
-                    continue;
+    // Phase 2b: payload ingest BEFORE joining media
+    // downloads. A large media spool (minutes on a slow
+    // DHT) used to sit in front of every text/contact
+    // payload in the round — an accept/request deposit
+    // landed only after the media finished. Payloads
+    // ingest first (slot order among themselves), then
+    // media joins and ingests (slot order among media);
+    // ratchet order within each kind is unchanged, and a
+    // media placeholder's header message is a payload
+    // that now lands before its bytes finalize.
+    let mut actions: Vec<Option<SlotAction>> = actions.into_iter().map(Some).collect();
+    for pass in 0..2 {
+        if pass == 1 {
+            // Media downloads ran concurrently with the
+            // payload fetches + ingest above; collect
+            // their spool outcomes now.
+            while let Some(joined) = media_fetches.join_next().await {
+                if let Ok((action_index, downloaded)) = joined
+                    && let Some(Some(SlotAction::Media(_, slot))) = actions.get_mut(action_index)
+                {
+                    *slot = Some(downloaded);
                 }
-                // Spool already downloaded in phase 2a;
-                // finalize serially here, ack only after
-                // successful finalize.
-                let outcome = match downloaded {
-                    Some(Ok(spool_path)) => {
-                        let outcome =
-                            ingest_media_spool(state, &hit.peer, &hit.manifest, &spool_path);
-                        let _ = std::fs::remove_file(&spool_path);
-                        outcome
-                    }
-                    Some(Err(outcome)) => outcome,
-                    None => {
-                        warn!(
-                            "dht mailbox media fetch from {} did not complete; retry next poll",
-                            hit.peer
-                        );
-                        IngestOutcome::Retry
-                    }
-                };
-                if outcome == IngestOutcome::Landed {
-                    landed += 1;
-                    messages_changed = true;
-                    inbox.record(hit.manifest.message_id, now);
-                    inbox_changed = true;
-                    spawn_ack(
-                        dht.clone(),
-                        hit.secret,
-                        hit.peer.clone(),
-                        state.local_peer_id.clone(),
-                        hit.epoch,
-                        hit.slot,
-                        hit.manifest.message_id,
-                        now,
-                    );
-                }
-                // Refused/Retry: no dedupe record, no
-                // ack — retry next poll until expiry
-                // instead of losing mail nobody received.
             }
-            SlotAction::Payload(hit, payload_outcome) => {
-                if inbox.contains(hit.manifest.message_id) {
-                    spawn_ack(
-                        dht.clone(),
-                        hit.secret,
-                        hit.peer.clone(),
-                        state.local_peer_id.clone(),
-                        hit.epoch,
-                        hit.slot,
-                        hit.manifest.message_id,
-                        now,
-                    );
-                    continue;
+        }
+        for slot in &mut actions {
+            let take = matches!(
+                slot,
+                Some(SlotAction::Payload(..)) if pass == 0
+            ) || matches!(slot, Some(SlotAction::Media(..)) if pass == 1);
+            if !take {
+                continue;
+            }
+            let Some(action) = slot.take() else {
+                continue;
+            };
+            match action {
+                SlotAction::Media(hit, downloaded) => {
+                    // A duplicate deposit of an id that landed
+                    // earlier in this same round: ack, and
+                    // drop any spool downloaded for it.
+                    if inbox.contains(hit.manifest.message_id) {
+                        if let Some(Ok(spool_path)) = &downloaded {
+                            let _ = std::fs::remove_file(spool_path);
+                        }
+                        spawn_ack(
+                            dht.clone(),
+                            hit.secret,
+                            hit.peer.clone(),
+                            state.local_peer_id.clone(),
+                            hit.epoch,
+                            hit.slot,
+                            hit.manifest.message_id,
+                            now,
+                        );
+                        continue;
+                    }
+                    // Spool already downloaded in phase 2a;
+                    // finalize serially here, ack only after
+                    // successful finalize.
+                    let outcome = match downloaded {
+                        Some(Ok(spool_path)) => {
+                            let outcome =
+                                ingest_media_spool(state, &hit.peer, &hit.manifest, &spool_path);
+                            let _ = std::fs::remove_file(&spool_path);
+                            outcome
+                        }
+                        Some(Err(outcome)) => outcome,
+                        None => {
+                            warn!(
+                                "dht mailbox media fetch from {} did not complete; retry next poll",
+                                hit.peer
+                            );
+                            IngestOutcome::Retry
+                        }
+                    };
+                    if outcome == IngestOutcome::Landed {
+                        landed += 1;
+                        messages_changed = true;
+                        inbox.record(hit.manifest.message_id, now);
+                        inbox_changed = true;
+                        spawn_ack(
+                            dht.clone(),
+                            hit.secret,
+                            hit.peer.clone(),
+                            state.local_peer_id.clone(),
+                            hit.epoch,
+                            hit.slot,
+                            hit.manifest.message_id,
+                            now,
+                        );
+                    }
+                    // Refused/Retry: no dedupe record, no
+                    // ack — retry next poll until expiry
+                    // instead of losing mail nobody received.
                 }
-                match payload_outcome {
-                    Some(Ok(Some(payload))) => {
-                        let outcome = ingest(state, &hit.peer, hit.manifest.kind, &payload);
-                        if outcome == IngestOutcome::Landed {
-                            landed += 1;
-                            messages_changed = true;
-                            // Dedupe + ack only after a
-                            // successful ingest (all kinds):
-                            // a refused deposit retries next
-                            // poll until mailbox expiry. Ack
-                            // (= sender marks delivered) only
-                            // what actually landed; a refused
-                            // deposit confirms nothing.
-                            inbox.record(hit.manifest.message_id, now);
-                            inbox_changed = true;
-                            spawn_ack(
-                                dht.clone(),
-                                hit.secret,
-                                hit.peer.clone(),
-                                state.local_peer_id.clone(),
-                                hit.epoch,
-                                hit.slot,
-                                hit.manifest.message_id,
-                                now,
+                SlotAction::Payload(hit, payload_outcome) => {
+                    if inbox.contains(hit.manifest.message_id) {
+                        spawn_ack(
+                            dht.clone(),
+                            hit.secret,
+                            hit.peer.clone(),
+                            state.local_peer_id.clone(),
+                            hit.epoch,
+                            hit.slot,
+                            hit.manifest.message_id,
+                            now,
+                        );
+                        continue;
+                    }
+                    match payload_outcome {
+                        Some(Ok(Some(payload))) => {
+                            let outcome = ingest(state, &hit.peer, hit.manifest.kind, &payload);
+                            if outcome == IngestOutcome::Landed {
+                                landed += 1;
+                                messages_changed = true;
+                                // Dedupe + ack only after a
+                                // successful ingest (all kinds):
+                                // a refused deposit retries next
+                                // poll until mailbox expiry. Ack
+                                // (= sender marks delivered) only
+                                // what actually landed; a refused
+                                // deposit confirms nothing.
+                                inbox.record(hit.manifest.message_id, now);
+                                inbox_changed = true;
+                                spawn_ack(
+                                    dht.clone(),
+                                    hit.secret,
+                                    hit.peer.clone(),
+                                    state.local_peer_id.clone(),
+                                    hit.epoch,
+                                    hit.slot,
+                                    hit.manifest.message_id,
+                                    now,
+                                );
+                            }
+                        }
+                        Some(Ok(None)) => {
+                            info!(
+                                "dht mailbox manifest {} from {} has missing chunks; retry next poll",
+                                hit.manifest.message_id, hit.peer
                             );
                         }
-                    }
-                    Some(Ok(None)) => {
-                        info!(
-                            "dht mailbox manifest {} from {} has missing chunks; retry next poll",
-                            hit.manifest.message_id, hit.peer
-                        );
-                    }
-                    Some(Err(e)) => {
-                        warn!("dht mailbox fetch from {} failed: {e}", hit.peer);
-                    }
-                    None => {
-                        warn!(
-                            "dht mailbox fetch from {} did not complete; retry next poll",
-                            hit.peer
-                        );
+                        Some(Err(e)) => {
+                            warn!("dht mailbox fetch from {} failed: {e}", hit.peer);
+                        }
+                        None => {
+                            warn!(
+                                "dht mailbox fetch from {} did not complete; retry next poll",
+                                hit.peer
+                            );
+                        }
                     }
                 }
             }

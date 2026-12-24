@@ -173,8 +173,14 @@ fn downscale(rgba: Vec<u8>, width: u32, height: u32) -> Option<ThumbPixels> {
 
 /// Photo/GIF thumbnail pixels, EXIF orientation applied.
 fn photo_thumbnail(path: &Path) -> Option<ThumbPixels> {
+    // Bounded read + decode: a huge/hostile file in the
+    // gallery must be a placeholder tile, not an OOM crash
+    // on reopen (the worker decodes every tile).
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > 128 * 1024 * 1024) {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
-    let decoded = image::load_from_memory(&bytes).ok()?;
+    let decoded = crate::decode_image_bounded(&bytes)?;
     let thumb = decoded.thumbnail(THUMB_EDGE, THUMB_EDGE).to_rgba8();
     let (width, height) = thumb.dimensions();
     if width == 0 || height == 0 {
@@ -192,6 +198,9 @@ fn photo_thumbnail(path: &Path) -> Option<ThumbPixels> {
 
 /// First-frame thumbnail of a video note (VP8 keyframe).
 fn video_note_thumbnail(path: &Path) -> Option<ThumbPixels> {
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > 128 * 1024 * 1024) {
+        return None;
+    }
     let bytes = std::fs::read(path).ok()?;
     let mut player = aether_media::VideoNotePlayer::from_bytes(&bytes).ok()?;
     let frame = player.decode_next().ok().flatten()?;

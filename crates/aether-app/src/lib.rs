@@ -10188,9 +10188,95 @@ fn run_in_background_with_deliver<T: Send + 'static>(
     deliver: impl FnOnce(T) + Send + 'static,
 ) {
     std::thread::spawn(move || {
-        let result = work();
-        deliver(result);
+        // A panicking worker (e.g. a media decode on a
+        // hostile file) must not take the process down or
+        // vanish silently: record it in the crash log and
+        // breadcrumb trail. There is no result to deliver,
+        // so the caller's repaint is skipped — the panic
+        // hook has already written the crash line.
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)) {
+            Ok(result) => deliver(result),
+            Err(_) => {
+                error!("background work panicked; result not delivered");
+                crash_breadcrumb("background-work-panic");
+            }
+        }
     });
+}
+
+/// Crash log file (in the data dir): panic lines plus a
+/// short breadcrumb trail of the last user actions, so a
+/// device crash/freeze report carries evidence instead of
+/// a guess. Bounded: the file is truncated back when it
+/// passes the cap, keeping the newest lines.
+static CRASH_LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+const CRASH_LOG_MAX_BYTES: u64 = 256 * 1024;
+
+fn crash_log_append(line: &str) {
+    let Some(path) = CRASH_LOG_PATH.get() else {
+        return;
+    };
+    use std::io::Write as _;
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > CRASH_LOG_MAX_BYTES) {
+        let _ = std::fs::write(path, "");
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(file, "{} {line}", now_millis());
+    }
+}
+
+/// Record one breadcrumb (action name only — never peer
+/// ids, message content or file names).
+pub(crate) fn crash_breadcrumb(action: &str) {
+    crash_log_append(&format!("breadcrumb {action}"));
+}
+
+/// Install the panic hook writing to `<data_dir>/crash.log`
+/// (chaining the previous hook). Idempotent per process.
+fn install_crash_log(data_dir: &Path) {
+    if CRASH_LOG_PATH.set(data_dir.join("crash.log")).is_err() {
+        return;
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let location = info
+            .location()
+            .map_or_else(|| "unknown".to_string(), |loc| loc.to_string());
+        let payload = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|text| (*text).to_string())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "non-string panic".to_string());
+        crash_log_append(&format!("panic at {location}: {payload}"));
+        previous(info);
+    }));
+    crash_breadcrumb("startup");
+}
+
+/// Bounded image decode: byte cap + decoder allocation/
+/// dimension limits, so a decompression-bomb photo/file
+/// is a placeholder, never an OOM crash. `max_alloc` is
+/// the decoded-pixel budget (256 MiB ≈ 64 MP RGBA, the
+/// same bound the send transcode uses).
+pub(crate) fn decode_image_bounded(bytes: &[u8]) -> Option<image::DynamicImage> {
+    const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
+    if bytes.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    limits.max_image_width = Some(32_768);
+    limits.max_image_height = Some(32_768);
+    reader.limits(limits);
+    reader.decode().ok()
 }
 
 /// Strip the " (N chunks)" suffix media messages carry in their
@@ -11299,7 +11385,7 @@ fn store_thumbnail_buffer(key: String, buffer: SharedPixelBuffer<Rgba8Pixel>) {
 /// orientation applied. `None` on undecodable bytes. Returns
 /// the pixel buffer (Send) so worker threads can decode.
 fn decode_thumbnail_buffer(bytes: &[u8]) -> Option<SharedPixelBuffer<Rgba8Pixel>> {
-    let decoded = image::load_from_memory(bytes).ok()?;
+    let decoded = decode_image_bounded(bytes)?;
     let thumb = decoded
         .thumbnail(MESSAGE_THUMB_EDGE, MESSAGE_THUMB_EDGE)
         .to_rgba8();
@@ -18351,7 +18437,15 @@ fn asset_names(subdir: &str, extension: &str) -> Vec<String> {
 /// animated in the UI. Returns `None` when the bytes are not a
 /// decodable image.
 fn decode_image_bytes(bytes: &[u8]) -> Option<Image> {
-    let decoded = image::load_from_memory(bytes).ok()?;
+    let decoded = decode_image_bounded(bytes)?;
+    // Bound the full-size RGBA copy (+ EXIF rotation copy)
+    // the viewer holds: beyond this edge the extra pixels
+    // are invisible on a phone but double-digit MiB each.
+    let decoded = if decoded.width().max(decoded.height()) > 4096 {
+        decoded.thumbnail(4096, 4096)
+    } else {
+        decoded
+    };
     let rgba = decoded.to_rgba8();
     let (width, height) = rgba.dimensions();
     if width == 0 || height == 0 {
@@ -23590,6 +23684,10 @@ fn apply_screen_target(state: &Arc<AppState>, sharing: bool) {
 /// add the VP8 track + start the pipeline video thread.
 /// The session kind was already upgraded by consent.
 fn upgrade_call_media_to_video(state: &Arc<AppState>) -> bool {
+    if !crate::android::camera_permission_granted() {
+        warn!("add-video upgrade refused: camera permission not granted");
+        return false;
+    }
     let (Some(pc), Some(pipeline)) = (
         state
             .peer_connection
@@ -23696,6 +23794,33 @@ fn send_add_video_offer_blocking(state: &Arc<AppState>, token: Option<u64>) {
 /// Ask the peer to add video (capability-gated). Refusal /
 /// expiry keeps the call exactly as it was.
 fn request_add_video_locally(state: &Arc<AppState>) {
+    // Camera permission gate: asking the peer to add video
+    // we cannot capture (CAMERA never granted — audio calls
+    // only request mic) upgraded into a dead/black video
+    // or a camera-open crash. Request + wait off the UI
+    // thread, then re-enter; denial keeps audio honestly.
+    if !crate::android::camera_permission_granted() {
+        static ADD_VIDEO_CAMERA_WAIT: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(false);
+        if ADD_VIDEO_CAMERA_WAIT.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let state = state.clone();
+        std::thread::spawn(move || {
+            let granted = crate::android::wait_for_camera_permission();
+            ADD_VIDEO_CAMERA_WAIT.store(false, Ordering::SeqCst);
+            if granted {
+                request_add_video_locally(&state);
+            } else {
+                set_call_notice(
+                    &state,
+                    "Video needs camera permission — allow it in the system dialog, or turn it on in Android Settings. The call stays audio.",
+                    "ভিডিওর জন্য ক্যামেরার অনুমতি লাগবে — সিস্টেম ডায়ালগে অনুমতি দিন, বা Android Settings থেকে চালু করুন। কল অডিওই থাকবে।",
+                );
+            }
+        });
+        return;
+    }
     let peer_id = state
         .call
         .lock()
@@ -23738,6 +23863,12 @@ fn request_add_video_locally(state: &Arc<AppState>) {
 /// Answer the peer's add-video request (UI accept/refuse).
 /// Expiry is enforced in the core: a late accept refuses.
 fn answer_media_change_locally(state: &Arc<AppState>, accepted: bool) {
+    // Camera permission gate (worker thread): accepting
+    // without CAMERA granted must refuse honestly after
+    // the dialog, not upgrade into a dead camera.
+    let accepted = accepted
+        && (crate::android::camera_permission_granted()
+            || crate::android::wait_for_camera_permission());
     let answered = state.call.lock().ok().and_then(|mut guard| {
         guard.as_mut().and_then(|call| {
             let peer_id = call.peer_id.clone();
@@ -30160,52 +30291,75 @@ fn wire_contact_block_toggle(app: &AppWindow, state: &Arc<AppState>) {
         let weak = weak.clone();
         let state_clone = state_clone.clone();
         app.on_accept_contact_request(move |peer_id| {
-            match contact_presence::accept_contact(&state_clone, &peer_id) {
-                Ok(()) => {
-                    // A first message gate-parked while this
-                    // peer was pending-outgoing (accept
-                    // reordered behind it) replays on the
-                    // node task now that acceptance landed.
-                    queue_replay_parked_frames(&state_clone, &peer_id);
-                    // slice13: profile goes to the newly
-                    // accepted contact (rename/bio/avatar).
-                    settings_profile_app::send_profile_to(&state_clone, &peer_id);
-                    clear_error(&weak);
-                    if let Some(app) = weak.upgrade() {
+            // Accept does store writes, session setup and
+            // frame deposits: on the UI thread it froze the
+            // app on tap (and again on reopen repaint).
+            // Work on a worker; repaint only in `done`.
+            crash_breadcrumb("accept-contact");
+            let peer_id = peer_id.to_string();
+            let state_work = state_clone.clone();
+            let state_done = state_clone.clone();
+            let weak_done = weak.clone();
+            run_in_background(
+                weak.clone(),
+                move || {
+                    let result = contact_presence::accept_contact(&state_work, &peer_id)
+                        .map_err(|e| e.to_string());
+                    if result.is_ok() {
+                        // A first message gate-parked while
+                        // this peer was pending-outgoing
+                        // replays now acceptance landed.
+                        queue_replay_parked_frames(&state_work, &peer_id);
+                        // slice13: profile to the newly
+                        // accepted contact.
+                        settings_profile_app::send_profile_to(&state_work, &peer_id);
+                    }
+                    result
+                },
+                move |app, result| match result {
+                    Ok(()) => {
+                        clear_error(&weak_done);
                         app.set_contacts_status(SharedString::from(localise_ui(tr(
-                            &state_clone,
+                            &state_done,
                             "Connected — you can message now.",
                             "সংযুক্ত — এখন বার্তা পাঠাতে পারবেন।",
                         ))));
-                        refresh_chats(&app, &state_clone);
-                        // slice11: mode + pending route update.
-                        refresh_messages(&app, &state_clone);
-                        contact_presence::refresh_pending_contacts(&app, &state_clone);
-                        // Room row Accept (redeemed room) must
-                        // clear with the pending list.
-                        ephemeral_room_app::refresh_rooms(&app, &state_clone);
+                        refresh_chats(app, &state_done);
+                        refresh_messages(app, &state_done);
+                        contact_presence::refresh_pending_contacts(app, &state_done);
+                        ephemeral_room_app::refresh_rooms(app, &state_done);
                     }
-                }
-                Err(e) => show_error(&weak, &e.to_string()),
-            }
+                    Err(e) => show_error(&weak_done, &e),
+                },
+            );
         });
     }
     {
         let weak = weak.clone();
         let state_clone = state_clone.clone();
         app.on_decline_contact_request(move |peer_id| {
-            match contact_presence::decline_contact(&state_clone, &peer_id) {
-                Ok(()) => {
-                    clear_error(&weak);
-                    if let Some(app) = weak.upgrade() {
-                        refresh_chats(&app, &state_clone);
-                        refresh_messages(&app, &state_clone); // slice11
-                        contact_presence::refresh_pending_contacts(&app, &state_clone);
-                        ephemeral_room_app::refresh_rooms(&app, &state_clone);
+            crash_breadcrumb("decline-contact");
+            let peer_id = peer_id.to_string();
+            let state_work = state_clone.clone();
+            let state_done = state_clone.clone();
+            let weak_done = weak.clone();
+            run_in_background(
+                weak.clone(),
+                move || {
+                    contact_presence::decline_contact(&state_work, &peer_id)
+                        .map_err(|e| e.to_string())
+                },
+                move |app, result| match result {
+                    Ok(()) => {
+                        clear_error(&weak_done);
+                        refresh_chats(app, &state_done);
+                        refresh_messages(app, &state_done);
+                        contact_presence::refresh_pending_contacts(app, &state_done);
+                        ephemeral_room_app::refresh_rooms(app, &state_done);
                     }
-                }
-                Err(e) => show_error(&weak, &e.to_string()),
-            }
+                    Err(e) => show_error(&weak_done, &e),
+                },
+            );
         });
     }
     app.on_toggle_block_contact(move |peer_id| {
@@ -43357,6 +43511,7 @@ pub fn run_app() -> anyhow::Result<()> {
     init_logging();
     let data_dir = resolve_data_dir();
     let _ = std::fs::create_dir_all(&data_dir);
+    install_crash_log(&data_dir);
     // First paint first: the window goes up with a busy shell
     // and `startup` (store open, identity, node bind — the
     // bind alone can take seconds on a cold network) runs on
