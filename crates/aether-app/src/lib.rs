@@ -11185,6 +11185,58 @@ pub(crate) fn peer_is_accepted_contact(state: &AppState, peer_id: &str) -> bool 
     peer_may_call(state, peer_id)
 }
 
+/// Backend composer gate for direct sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DirectSendGate {
+    /// Accepted (or legacy/saved): send normally.
+    Allow,
+    /// Our request is pending: queue locally only, no wire.
+    ParkFirstContact,
+    /// Refuse: persist nothing.
+    Refuse(&'static str),
+}
+
+/// Gate decision for a direct peer. Fails closed.
+pub(crate) fn direct_send_gate(state: &AppState, peer_id: &str) -> DirectSendGate {
+    if peer_id == state.local_peer_id || peer_is_accepted_contact(state, peer_id) {
+        return DirectSendGate::Allow;
+    }
+    let canonical = state.session.canonical_identity(peer_id);
+    let (refused, incoming, crossed) =
+        state
+            .contact_book
+            .lock()
+            .map_or((true, false, false), |book| {
+                let entries = [book.get(peer_id), book.get(&canonical)];
+                (
+                    entries.iter().flatten().any(|entry| {
+                        matches!(
+                            entry.state,
+                            aether_messaging::contact::ContactState::Declined
+                                | aether_messaging::contact::ContactState::Blocked
+                        )
+                    }),
+                    entries.iter().flatten().any(|entry| {
+                        entry.state == aether_messaging::contact::ContactState::PendingIncoming
+                    }),
+                    entries.iter().flatten().any(|entry| {
+                        entry.state == aether_messaging::contact::ContactState::PendingOutgoing
+                            && entry.crossed_incoming
+                    }),
+                )
+            });
+    if refused {
+        return DirectSendGate::Refuse("contact declined or blocked");
+    }
+    if incoming || crossed {
+        return DirectSendGate::Refuse("accept the contact request first");
+    }
+    if peer_is_pending_outgoing(state, peer_id) {
+        return DirectSendGate::ParkFirstContact;
+    }
+    DirectSendGate::Refuse("contact not accepted yet")
+}
+
 /// Whether deposits from `peer_id` may be fetched from the
 /// public DHT mailbox at all: an accepted contact, an own
 /// linked device, or a current fellow group/channel member
@@ -13361,6 +13413,35 @@ pub(crate) fn patch_chat_presence(app: &AppWindow, state: &AppState, peer_id: &s
         }
     }
     patch_header_presence(app, state, peer_id, known, online, &label, &state_code);
+    patch_profile_presence(app, state, peer_id, &label, &state_code);
+}
+
+/// Patch the open peer-profile overlay presence, only when
+/// it shows this peer and the value changed.
+fn patch_profile_presence(
+    app: &AppWindow,
+    state: &AppState,
+    peer_id: &str,
+    label: &str,
+    state_code: &str,
+) {
+    if !app.get_profile_visible() || app.get_profile_kind().as_str() != "peer" {
+        return;
+    }
+    let profile_peer = app.get_profile_peer_id();
+    if profile_peer.is_empty()
+        || state.session.canonical_identity(profile_peer.as_str())
+            != state.session.canonical_identity(peer_id)
+    {
+        return;
+    }
+    let label = localise_ui(label.to_string());
+    if app.get_profile_presence_state().as_str() != state_code
+        || app.get_profile_presence_label().as_str() != label
+    {
+        app.set_profile_presence_state(SharedString::from(state_code.to_string()));
+        app.set_profile_presence_label(SharedString::from(label));
+    }
 }
 
 /// Patch the open-conversation header presence, direct chats
@@ -13420,8 +13501,17 @@ pub(crate) fn patch_all_chat_presence(app: &AppWindow, state: &AppState) {
                 .map(|peer| (conversation.id.clone(), peer.clone()))
         })
         .collect();
-    let presence_badges =
-        presence_badges_for(state, &peer_by_id.values().cloned().collect::<Vec<_>>());
+    let profile_peer = if app.get_profile_visible() && app.get_profile_kind().as_str() == "peer" {
+        let peer = app.get_profile_peer_id();
+        (!peer.is_empty()).then(|| state.session.canonical_identity(peer.as_str()))
+    } else {
+        None
+    };
+    let mut peer_ids: Vec<String> = peer_by_id.values().cloned().collect();
+    if let Some(peer) = &profile_peer {
+        peer_ids.push(peer.clone());
+    }
+    let presence_badges = presence_badges_for(state, &peer_ids);
     let model = app.get_chats();
     for row in 0..model.row_count() {
         let Some(mut item) = model.row_data(row) else {
@@ -13454,6 +13544,13 @@ pub(crate) fn patch_all_chat_presence(app: &AppWindow, state: &AppState) {
         let (known, online, label, state_code) =
             presence_badges.get(peer_id).cloned().unwrap_or_default();
         patch_header_presence(app, state, peer_id, known, online, &label, &state_code);
+    }
+    if let Some(profile_peer) = &profile_peer {
+        let (_, _, label, state_code) = presence_badges
+            .get(profile_peer)
+            .cloned()
+            .unwrap_or_default();
+        patch_profile_presence(app, state, profile_peer, &label, &state_code);
     }
 }
 
@@ -16734,6 +16831,23 @@ fn send_text_part_to_conversation(
         })
         .or_else(|| current_peer_id(state))
         .ok_or_else(|| anyhow::anyhow!("no peer for this conversation"))?;
+    match direct_send_gate(state, &peer_id) {
+        DirectSendGate::Allow => {}
+        DirectSendGate::Refuse(reason) => anyhow::bail!(reason),
+        DirectSendGate::ParkFirstContact => {
+            // First message while our request is pending:
+            // queue locally, drive the request, no wire copy
+            // until acceptance un-parks it on flush.
+            if queue_text_locally(state, conversation_id, text, expires_at, None).is_none() {
+                anyhow::bail!("could not persist message locally");
+            }
+            if let Some(state_arc) = state.arc_self() {
+                contact_presence::request_contact(&state_arc, &peer_id, conversation_id);
+            }
+            touch_conversation(state, conversation_id);
+            return Ok(());
+        }
+    }
     // Identity-change gate (Signal parity): do not seal new
     // text to keys that replaced the accepted ones until the
     // user re-verifies the new safety number. The composer
@@ -22023,6 +22137,11 @@ async fn flush_queued_messages_pass(
             // passed (that silently dropped group copies).
             continue;
         };
+        if direct_send_gate(state, &peer_id) != DirectSendGate::Allow {
+            // Parked first-contact / refused: no dial, relay,
+            // deposit or wake until acceptance.
+            continue;
+        }
         if !state.session.has_session(&peer_id) {
             // No ratchet yet: encrypting (live or DHT mailbox)
             // cannot succeed, so dialling/publishing here only
@@ -29348,14 +29467,11 @@ fn on_peer_connection_event(
 #[expect(clippy::too_many_lines)]
 async fn node_task(
     state: Arc<AppState>,
-    node: Node,
-    mut rx: tokio::sync::mpsc::Receiver<NodeRequest>,
+    node: Arc<Node>,
+    rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<NodeRequest>>>,
     weak: Weak<AppWindow>,
 ) {
-    // Shared so every outbound request runs in its own task:
-    // one dead dial (seconds) must never queue the next
-    // message, call offer, or incoming frame behind it.
-    let node = Arc::new(node);
+    let mut rx = rx.lock().await;
     // dial-p0: restore persisted provenanced candidates
     // into the node's dial ordering at startup.
     if let Ok(map) = state.peer_candidates.lock() {
@@ -29367,8 +29483,6 @@ async fn node_task(
     }
     // Last voice-timer text pushed to the UI, so the timer updates
     // once a second instead of every loop tick.
-    let mut voice_timer_shown = String::new();
-    let mut video_note_timer_shown = String::new();
     // The DHT handle, for global endpoint-id search from the UI:
     // cloned once here because the node moves into this task.
     if let Some(dht) = node.dht_discovery()
@@ -29383,32 +29497,24 @@ async fn node_task(
     node.set_identity_fingerprint(&state.fingerprint);
     // Last call-duration text pushed to the UI (same once-a-second
     // push pattern as the voice timer).
-    let mut call_duration_shown = String::new();
     // Last presence-expiry re-patch (millis): presence TTLs
     // expire silently, so rows are re-patched change-only on
     // a slow cadence instead of relying on incidental full
     // refreshes to clear a stale "online".
-    let mut last_presence_patch_millis = 0u64;
     // ANR slice E cadences for UPnP status + QUIC snapshot.
-    let mut last_upnp_status_millis = 0u64;
-    let mut last_quic_snapshot_millis = 0u64;
     // slice2: trust-cache refresh + due-redial cadence,
     // peer-event action debounce.
-    let mut last_trust_refresh_millis = 0u64;
     let mut peer_event_actions: HashMap<String, u64> = HashMap::new();
     // slice2: first live refresh at once (own/peer devices
     // + identity-change demotion join the seed snapshot).
     refresh_inbound_trust_cache(&state);
     // Last call-video preview refresh (millis): the preview
     // images refresh at most twice a second (see below).
-    let mut last_call_preview_millis = 0u64;
     // Last group ring/spotlight repaint (millis): ~8 Hz
     // while a group call is live, image-free.
-    let mut last_group_ring_millis = 0u64;
     // Generation of the remote video frame last painted: when a
     // new remote frame arrives the preview refreshes at once
     // instead of waiting for the 500 ms poll (see below).
-    let mut last_remote_video_seq = 0u64;
     // A request the `select!` wait below woke for, handled at
     // the top of the next iteration before housekeeping.
     let mut pending_request: Option<NodeRequest> = None;
@@ -29416,6 +29522,8 @@ async fn node_task(
     // `select!` branch is disabled instead of spinning on
     // an immediately-ready `None`.
     let mut rx_open = true;
+    let mut housekeeping =
+        tokio::spawn(housekeeping_task(state.clone(), node.clone(), weak.clone()));
     loop {
         // Drain pending send requests first, each in its own
         // task: sends/handshakes/lookups/deposits run in
@@ -30114,6 +30222,112 @@ async fn node_task(
                 }
             });
         }
+        // Wait for the next event instead of polling every
+        // 50 ms: a UI request or an incoming frame wakes the
+        // loop at once, and the adaptive
+        // tick only bounds how stale the periodic housekeeping
+        // above (timers, throttled flushes, status lines) can
+        // get. Idle that is 1 s — twenty times fewer wakeups
+        // than the old fixed poll, with no added latency for
+        // real events. All three receive futures are
+        // cancel-safe (`mpsc::Receiver::recv`), so losing the
+        // race drops nothing.
+        tokio::select! {
+            biased;
+            request = rx.recv(), if rx_open => match request {
+                Some(request) => pending_request = Some(request),
+                None => rx_open = false,
+            },
+            // slice2: new-peer-connection event (debounced
+            // in protocol and again here per peer).
+            event = node.next_peer_event() => if let Some(event) = event {
+                let peer_id = event.peer.to_string();
+                let now = now_millis();
+                let last = peer_event_actions.get(&peer_id).copied().unwrap_or(0);
+                if now.saturating_sub(last) >= 30_000 {
+                    peer_event_actions.insert(peer_id, now);
+                    on_peer_connection_event(&state, &node, &weak, &event);
+                }
+            },
+            frame = node.next_frame() => if let Some(frame) = frame {
+                // slice2: socket sighting for presence fusion.
+                note_socket_presence(&state, &frame.peer.to_string());
+                let outcome = Box::pin(handle_incoming_frame(&state, &node, frame, &weak)).await;
+                if !matches!(outcome, FrameOutcome::Ignored) {
+                    // A frame from a peer means the peer is
+                    // reachable now: flush the online retry queue to
+                    // it (throttled to once per 5 s), in its own
+                    // task so a dead-peer dial in the flush cannot
+                    // stall the next incoming frame / call signal.
+                    {
+                        let state = state.clone();
+                        let node = node.clone();
+                        tokio::spawn(async move {
+                            let _ = flush_if_due(&state, &node, 5_000).await;
+                        });
+                    }
+                    // Repaint only what the handler said
+                    // changed; Handled handlers already
+                    // patched their own surface.
+                    // ANR slice E: coalesced repaint — a burst
+                    // of frames drains as one rebuild (see
+                    // `schedule_ui_refresh`), never one full
+                    // chats+messages rebuild per frame queued
+                    // back to back on the UI thread.
+                    match outcome {
+                        FrameOutcome::MessageArrived(conversation_id) => {
+                            schedule_message_arrival(&state, &weak, conversation_id);
+                        }
+                        FrameOutcome::CallUpdate => {
+                            schedule_ui_refresh(&state, &weak, ui_refresh::CALL);
+                        }
+                        FrameOutcome::FullRefresh => {
+                            schedule_ui_refresh(
+                                &state,
+                                &weak,
+                                ui_refresh::CHATS
+                                    | ui_refresh::MESSAGES
+                                    | ui_refresh::CALL,
+                            );
+                        }
+                        FrameOutcome::Ignored | FrameOutcome::Handled => {}
+                    }
+                }
+            } else {
+                info!("P2P node closed; node task ending");
+                housekeeping.abort();
+                return;
+            },
+            done = &mut housekeeping => {
+                warn!("housekeeping task ended ({done:?}); respawning after backoff");
+                let state = state.clone();
+                let node = node.clone();
+                let weak = weak.clone();
+                housekeeping = tokio::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    housekeeping_task(state, node, weak).await;
+                });
+            }
+        }
+    }
+}
+
+/// Periodic housekeeping, decoupled from the node event
+/// loop: poll_call/relay ticks can park for dial-scale
+/// seconds and must never stall incoming frames/requests.
+#[expect(clippy::too_many_lines)] // moved verbatim from node_task
+async fn housekeeping_task(state: Arc<AppState>, node: Arc<Node>, weak: Weak<AppWindow>) {
+    let mut voice_timer_shown = String::new();
+    let mut video_note_timer_shown = String::new();
+    let mut call_duration_shown = String::new();
+    let mut last_presence_patch_millis = 0u64;
+    let mut last_upnp_status_millis = 0u64;
+    let mut last_quic_snapshot_millis = 0u64;
+    let mut last_trust_refresh_millis = 0u64;
+    let mut last_call_preview_millis = 0u64;
+    let mut last_group_ring_millis = 0u64;
+    let mut last_remote_video_seq = 0u64;
+    loop {
         // Poll the call state (cheap checks, throttled
         // inside): ICE-connected -> mark the call connected,
         // ringing past the timeout -> fail it, node addresses
@@ -30420,83 +30634,62 @@ async fn node_task(
                 }
             });
         }
-        // Wait for the next event instead of polling every
-        // 50 ms: a UI request or an incoming frame wakes the
-        // loop at once, and the adaptive
-        // tick only bounds how stale the periodic housekeeping
-        // above (timers, throttled flushes, status lines) can
-        // get. Idle that is 1 s — twenty times fewer wakeups
-        // than the old fixed poll, with no added latency for
-        // real events. All three receive futures are
-        // cancel-safe (`mpsc::Receiver::recv`), so losing the
-        // race drops nothing.
-        let tick = node_tick_interval(&state);
-        tokio::select! {
-            biased;
-            request = rx.recv(), if rx_open => match request {
-                Some(request) => pending_request = Some(request),
-                None => rx_open = false,
-            },
-            // slice2: new-peer-connection event (debounced
-            // in protocol and again here per peer).
-            event = node.next_peer_event() => if let Some(event) = event {
-                let peer_id = event.peer.to_string();
-                let now = now_millis();
-                let last = peer_event_actions.get(&peer_id).copied().unwrap_or(0);
-                if now.saturating_sub(last) >= 30_000 {
-                    peer_event_actions.insert(peer_id, now);
-                    on_peer_connection_event(&state, &node, &weak, &event);
+        tokio::time::sleep(node_tick_interval(&state)).await;
+    }
+}
+
+/// Respawn delay ladder for node-task panics; `None`
+/// after 8 consecutive fast failures (deterministic panic).
+fn node_respawn_delay(fast_failures: u32) -> Option<std::time::Duration> {
+    let secs = match fast_failures {
+        1 => 1,
+        2 => 2,
+        3 => 5,
+        4 => 15,
+        5..=8 => 30,
+        _ => return None,
+    };
+    Some(std::time::Duration::from_secs(secs))
+}
+
+/// Supervisor: respawn node_task on panic (same Node/rx,
+/// queued requests survive); normal close does not
+/// respawn the dead node.
+async fn node_supervisor(
+    state: Arc<AppState>,
+    node: Arc<Node>,
+    rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<NodeRequest>>>,
+    weak: Weak<AppWindow>,
+) {
+    let mut fast_failures = 0u32;
+    loop {
+        let started = std::time::Instant::now();
+        let handle = tokio::spawn(node_task(
+            state.clone(),
+            node.clone(),
+            rx.clone(),
+            weak.clone(),
+        ));
+        match handle.await {
+            Ok(()) => {
+                error!("node task ended: P2P node closed");
+                break;
+            }
+            Err(e) if e.is_cancelled() => break,
+            Err(e) => {
+                error!("node task panicked: {e}; respawning");
+                if started.elapsed() >= std::time::Duration::from_secs(60) {
+                    fast_failures = 0;
                 }
-            },
-            frame = node.next_frame() => if let Some(frame) = frame {
-                // slice2: socket sighting for presence fusion.
-                note_socket_presence(&state, &frame.peer.to_string());
-                let outcome = Box::pin(handle_incoming_frame(&state, &node, frame, &weak)).await;
-                if !matches!(outcome, FrameOutcome::Ignored) {
-                    // A frame from a peer means the peer is
-                    // reachable now: flush the online retry queue to
-                    // it (throttled to once per 5 s), in its own
-                    // task so a dead-peer dial in the flush cannot
-                    // stall the next incoming frame / call signal.
-                    {
-                        let state = state.clone();
-                        let node = node.clone();
-                        tokio::spawn(async move {
-                            let _ = flush_if_due(&state, &node, 5_000).await;
-                        });
-                    }
-                    // Repaint only what the handler said
-                    // changed; Handled handlers already
-                    // patched their own surface.
-                    // ANR slice E: coalesced repaint — a burst
-                    // of frames drains as one rebuild (see
-                    // `schedule_ui_refresh`), never one full
-                    // chats+messages rebuild per frame queued
-                    // back to back on the UI thread.
-                    match outcome {
-                        FrameOutcome::MessageArrived(conversation_id) => {
-                            schedule_message_arrival(&state, &weak, conversation_id);
-                        }
-                        FrameOutcome::CallUpdate => {
-                            schedule_ui_refresh(&state, &weak, ui_refresh::CALL);
-                        }
-                        FrameOutcome::FullRefresh => {
-                            schedule_ui_refresh(
-                                &state,
-                                &weak,
-                                ui_refresh::CHATS
-                                    | ui_refresh::MESSAGES
-                                    | ui_refresh::CALL,
-                            );
-                        }
-                        FrameOutcome::Ignored | FrameOutcome::Handled => {}
+                fast_failures += 1;
+                match node_respawn_delay(fast_failures) {
+                    Some(delay) => tokio::time::sleep(delay).await,
+                    None => {
+                        error!("node task panic loop; giving up respawn");
+                        break;
                     }
                 }
-            } else {
-                info!("P2P node closed; node task ending");
-                return;
-            },
-            () = tokio::time::sleep(tick) => {}
+            }
         }
     }
 }
@@ -44924,9 +45117,12 @@ fn init_app(app: &AppWindow, startup: Startup) {
         // would wait out its whole timeout with nobody listening.
         let state_clone = state.clone();
         let weak = app.as_weak();
-        state
-            .runtime
-            .spawn(node_task(state_clone, node, startup.node_rx, weak));
+        state.runtime.spawn(node_supervisor(
+            state_clone,
+            Arc::new(node),
+            Arc::new(tokio::sync::Mutex::new(startup.node_rx)),
+            weak,
+        ));
         // Eager session establishment can block per peer (a
         // DHT lookup waits out its timeout for an offline
         // peer), so it runs on a worker thread: first paint
