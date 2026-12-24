@@ -19,7 +19,7 @@
 //! Security properties of this core (the unauthenticated
 //! encapsulation sketch in the parity patch had none):
 //!
-//! - Every datagram is **AEAD-sealed** (XChaCha20-Poly1305)
+//! - Every datagram is **AEAD-sealed** (`XChaCha20`-Poly1305)
 //!   under a per-peer, per-direction, **per-epoch** key
 //!   derived from the established session secret with that
 //!   peer — the same ratchet-bound secret used for call

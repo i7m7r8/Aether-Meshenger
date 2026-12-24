@@ -22,7 +22,7 @@
 //! it for both, so neither side's new messages silently keep
 //! living under the old setting.
 //!
-//! [`MessageRecord::expires_at_millis`]: aether_store::records::MessageRecord::expires_at_millis
+//! (`aether_store::records::MessageRecord::expires_at_millis`)
 
 use aether_store::{Store, records::MessageRecord};
 use serde::{Deserialize, Serialize};

@@ -5914,7 +5914,7 @@ pub fn poll_biometric_result() -> i32 {
 /// APK — that made every picker request fail before any
 /// UI appeared ("file picker / image does nothing").
 /// Loading through `activity.getClassLoader()` (the Context
-/// method, LoadedApk PathClassLoader) is the route for
+/// method, `LoadedApk` `PathClassLoader`) is the route for
 /// native threads. NEVER `activity.getClass().getClassLoader()`:
 /// the activity is framework `NativeActivity`, whose class
 /// loader is the boot loader and cannot see `org.aether.*`.

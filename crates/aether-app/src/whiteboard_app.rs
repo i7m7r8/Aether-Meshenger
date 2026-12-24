@@ -43,8 +43,7 @@ use aether_messaging::whiteboard::{
 
 use crate::{
     AppState, AppWindow, CanvasItem, conversation_members, fan_out_envelope_with_own_devices,
-    is_bn, load_image_bytes, local_file_from_picked, now_millis, open_conversation_id,
-    run_picker_blocking, send_envelope_to_peer,
+    is_bn, load_image_bytes, now_millis, open_conversation_id, send_envelope_to_peer,
 };
 
 /// Encrypted-store key for the canvas book.
@@ -2200,13 +2199,7 @@ fn import_svg(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
     std::thread::spawn(move || {
         let bn = is_bn(&state);
         let outcome = (|| -> Result<Option<String>, String> {
-            let dialog = robius_file_picker::FileDialog::new().add_filter("SVG drawing", &["svg"]);
-            let local = run_picker_blocking(|tx| {
-                dialog.pick_file(move |result| {
-                    let _ = tx.send(local_file_from_picked(result));
-                })
-            })
-            .map_err(|e| {
+            let local = crate::pick_one_file(Some(("SVG drawing", &["svg"]))).map_err(|e| {
                 if bn {
                     format!("SVG ফাইল খোলা যায়নি: {e}")
                 } else {
@@ -2324,20 +2317,15 @@ fn insert_image(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
     std::thread::spawn(move || {
         let bn = is_bn(&state);
         let outcome = (|| -> Result<Option<String>, String> {
-            let dialog = robius_file_picker::FileDialog::new()
-                .add_filter("Image", &["png", "jpg", "jpeg", "gif", "webp"]);
-            let local = run_picker_blocking(|tx| {
-                dialog.pick_file(move |result| {
-                    let _ = tx.send(local_file_from_picked(result));
-                })
-            })
-            .map_err(|e| {
-                if bn {
-                    format!("ছবি খোলা যায়নি: {e}")
-                } else {
-                    format!("Could not open an image: {e}")
-                }
-            })?;
+            let local =
+                crate::pick_one_file(Some(("Image", &["png", "jpg", "jpeg", "gif", "webp"])))
+                    .map_err(|e| {
+                        if bn {
+                            format!("ছবি খোলা যায়নি: {e}")
+                        } else {
+                            format!("Could not open an image: {e}")
+                        }
+                    })?;
             let Some(local) = local else {
                 return Ok(None);
             };

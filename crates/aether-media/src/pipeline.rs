@@ -1094,6 +1094,7 @@ impl MediaPipeline {
     /// returning from stepped-away/hold cannot resurrect a
     /// share the roster was told was released. Returns
     /// whether the requested state is now in effect.
+    #[must_use]
     pub fn set_screen_sharing(&self, sharing: bool) -> bool {
         let _gate = self
             .mute_lock
@@ -1276,6 +1277,7 @@ impl MediaPipeline {
     /// request landing while the camera is off or the
     /// ladder is audio-only still takes effect on the first
     /// frame after video resumes.
+    #[must_use]
     pub fn request_local_keyframe(&self, now_millis: u64) -> bool {
         let last = self
             .last_local_keyframe_request_millis
@@ -1298,6 +1300,7 @@ impl MediaPipeline {
     /// being forgotten. The app polls this on its call
     /// tick and sends `CallSignaling::KeyframeRequest` to
     /// the live peer when it fires.
+    #[must_use]
     pub fn take_keyframe_request_due(&self, now_millis: u64) -> bool {
         let needs = self.remote_video_needs_keyframe.load(Ordering::Acquire);
         if needs <= self.keyframe_need_reported.load(Ordering::Acquire) {
@@ -1578,6 +1581,7 @@ impl MediaPipeline {
     /// genuine packet. A stale epoch in the same call is
     /// refused. Returns whether sealing is armed for
     /// exactly this `(call, epoch, secret)` afterwards.
+    #[must_use]
     pub fn arm_sframe(
         &self,
         call_id: [u8; 16],
@@ -1658,6 +1662,7 @@ impl MediaPipeline {
     /// peer mid-pipeline would seal one call's media
     /// under another call's key. Returns whether direct
     /// sealing is armed for exactly this call afterwards.
+    #[must_use]
     pub fn arm_direct_sframe(
         &self,
         local_id: &str,

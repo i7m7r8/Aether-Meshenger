@@ -1075,6 +1075,7 @@ impl CallEventHandler {
     }
 
     #[cfg(test)]
+    #[must_use]
     pub fn with_loopback_candidates_for_tests(mut self) -> Self {
         self.allow_loopback_candidates = true;
         self
@@ -1715,6 +1716,39 @@ pub async fn add_video_track(pc: &Arc<dyn PeerConnection>) -> Result<Arc<TrackLo
     Ok(track)
 }
 
+/// How long offer/answer creation waits for ICE gathering
+/// so the returned SDP carries candidates inline. Host
+/// candidates are immediate and srflx is one STUN round
+/// trip; the cap only bites when STUN/TURN is unreachable,
+/// where waiting longer gathers nothing anyway — late
+/// candidates still trickle via `on_ice_candidate`.
+const INLINE_ICE_GATHER_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+async fn inline_gathered_sdp(
+    pc: &Arc<dyn PeerConnection>,
+    fallback: String,
+    relay_only: bool,
+) -> String {
+    let deadline = tokio::time::Instant::now() + INLINE_ICE_GATHER_WAIT;
+    let mut best = fallback;
+    loop {
+        if let Some(desc) = pc.local_description().await {
+            let complete = desc.sdp.contains("a=end-of-candidates");
+            let stripped = strip_sdp_related_addresses(&desc.sdp, relay_only);
+            if stripped.contains("a=candidate:") {
+                best = stripped;
+            }
+            if complete {
+                return best;
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return best;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
 /// Create an SDP offer on a peer connection and set it as the local
 /// description. Returns the offer as text.
 ///
@@ -1727,10 +1761,12 @@ pub async fn create_offer(pc: &Arc<dyn PeerConnection>) -> Result<SdpOffer> {
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     let sdp_type = offer.sdp_type.to_string();
-    let sdp = strip_sdp_related_addresses(&offer.sdp, pc_relay_only(pc));
+    let relay_only = pc_relay_only(pc);
+    let fallback = strip_sdp_related_addresses(&offer.sdp, relay_only);
     pc.set_local_description(offer)
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    let sdp = inline_gathered_sdp(pc, fallback, relay_only).await;
     Ok(SdpOffer { sdp_type, sdp })
 }
 
@@ -1754,10 +1790,12 @@ pub async fn create_ice_restart_offer(pc: &Arc<dyn PeerConnection>) -> Result<Sd
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     let sdp_type = offer.sdp_type.to_string();
-    let sdp = strip_sdp_related_addresses(&offer.sdp, pc_relay_only(pc));
+    let relay_only = pc_relay_only(pc);
+    let fallback = strip_sdp_related_addresses(&offer.sdp, relay_only);
     pc.set_local_description(offer)
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    let sdp = inline_gathered_sdp(pc, fallback, relay_only).await;
     Ok(SdpOffer { sdp_type, sdp })
 }
 
@@ -2085,10 +2123,12 @@ pub async fn create_answer(pc: &Arc<dyn PeerConnection>, offer: &SdpOffer) -> Re
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
     let sdp_type = answer.sdp_type.to_string();
-    let sdp = strip_sdp_related_addresses(&answer.sdp, pc_relay_only(pc));
+    let relay_only = pc_relay_only(pc);
+    let fallback = strip_sdp_related_addresses(&answer.sdp, relay_only);
     pc.set_local_description(answer)
         .await
         .map_err(|e| MediaError::WebRtc(e.to_string()))?;
+    let sdp = inline_gathered_sdp(pc, fallback, relay_only).await;
     Ok(SdpOffer { sdp_type, sdp })
 }
 

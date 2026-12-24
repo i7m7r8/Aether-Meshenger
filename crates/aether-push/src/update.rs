@@ -1532,7 +1532,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(clippy::too_many_lines)]
     async fn download_and_verify_delta_full_fallback_and_cert_pin() {
         let old = synthetic_apk(b"CERT-A", b"old-payload-0123456789");
         let new = synthetic_apk(b"CERT-A", b"old-payload-0123456789-new-and-longer");

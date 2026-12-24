@@ -708,6 +708,15 @@ pub struct TrustBook {
 /// only lives while `Changed`, verified stamps only while
 /// `Verified`, and bounds are re-imposed on hostile/merged
 /// input.
+/// Stamp superseding an existing fact even in same ms.
+fn superseding_stamp(now_millis: u64, superseded_millis: u64) -> u64 {
+    if superseded_millis == 0 {
+        now_millis
+    } else {
+        now_millis.max(superseded_millis.saturating_add(1))
+    }
+}
+
 fn effective_banned(record: &TrustRecord, device_id: &str) -> bool {
     // slice4: ban vs unban tombstone stamps; tie fails
     // closed (a same-millis merge race must not unban).
@@ -995,7 +1004,9 @@ impl TrustBook {
         // merge CRDT (a later removal tombstone still wins
         // by its own newer stamp).
         if record.level.permits_message() {
-            record.contact_added_millis = record.contact_added_millis.max(now_millis);
+            record.contact_added_millis = record
+                .contact_added_millis
+                .max(superseding_stamp(now_millis, record.contact_removed_millis));
         }
         record.level
     }
@@ -1025,11 +1036,12 @@ impl TrustBook {
             if record.level == TrustLevel::Pending {
                 record.level = TrustLevel::Unknown;
             }
+            let discard = superseding_stamp(now_millis, record.request_cutoffs_cleared_millis);
             record.discard_requests_until_millis =
-                record.discard_requests_until_millis.max(now_millis);
+                record.discard_requests_until_millis.max(discard);
             record.request_cooldown_until_millis = record
                 .request_cooldown_until_millis
-                .max(now_millis.saturating_add(cooldown_millis));
+                .max(discard.saturating_add(cooldown_millis));
         }
     }
 
@@ -1042,8 +1054,9 @@ impl TrustBook {
             record.pending_fingerprint = None;
             record.pending_safety_number = None;
             record.level_before_change = None;
+            let discard = superseding_stamp(now_millis, record.request_cutoffs_cleared_millis);
             record.discard_requests_until_millis =
-                record.discard_requests_until_millis.max(now_millis);
+                record.discard_requests_until_millis.max(discard);
         }
     }
 
@@ -1070,8 +1083,9 @@ impl TrustBook {
         }
         let cleared =
             record.discard_requests_until_millis != 0 || record.request_cooldown_until_millis != 0;
-        record.request_cutoffs_cleared_millis =
-            record.request_cutoffs_cleared_millis.max(now_millis);
+        record.request_cutoffs_cleared_millis = record.request_cutoffs_cleared_millis.max(
+            superseding_stamp(now_millis, record.discard_requests_until_millis),
+        );
         record.discard_requests_until_millis = 0;
         record.request_cooldown_until_millis = 0;
         was_blocked || cleared
@@ -1320,7 +1334,9 @@ impl TrustBook {
     /// removal tombstone only when strictly newer than it.
     pub fn note_contact_added(&mut self, identity_id: &str, now_millis: u64) {
         if let Some(record) = self.record_mut(identity_id, now_millis) {
-            record.contact_added_millis = record.contact_added_millis.max(now_millis);
+            record.contact_added_millis = record
+                .contact_added_millis
+                .max(superseding_stamp(now_millis, record.contact_removed_millis));
             repair_record(record);
         }
     }
@@ -1330,7 +1346,9 @@ impl TrustBook {
     /// contact must not un-revoke its stolen device).
     pub fn note_contact_removed(&mut self, identity_id: &str, now_millis: u64) {
         if let Some(record) = self.record_mut(identity_id, now_millis) {
-            record.contact_removed_millis = record.contact_removed_millis.max(now_millis);
+            record.contact_removed_millis = record
+                .contact_removed_millis
+                .max(superseding_stamp(now_millis, record.contact_added_millis));
             repair_record(record);
         }
     }
@@ -1354,12 +1372,16 @@ impl TrustBook {
         let Some(record) = self.record_mut(identity_id, now_millis) else {
             return false;
         };
+        let stamp = superseding_stamp(
+            now_millis,
+            record.unbanned_devices.get(device_id).copied().unwrap_or(0),
+        );
         record.unbanned_devices.remove(device_id);
         record
             .banned_devices
             .entry(device_id.to_string())
-            .and_modify(|at| *at = (*at).max(now_millis))
-            .or_insert(now_millis);
+            .and_modify(|at| *at = (*at).max(stamp))
+            .or_insert(stamp);
         record.authorized_devices.remove(device_id);
         repair_record(record);
         true
@@ -1374,15 +1396,17 @@ impl TrustBook {
         let Some(record) = self.record_mut(identity_id, now_millis) else {
             return false;
         };
+        let banned_at = record.banned_devices.get(device_id).copied().unwrap_or(0);
         let was_banned = record.banned_devices.remove(device_id).is_some();
+        let stamp = superseding_stamp(now_millis, banned_at);
         // slice4: always stamp the unban tombstone (even if
         // this copy never saw the ban) so a stale own-device
         // sync carrying the ban cannot resurrect it.
         let entry = record
             .unbanned_devices
             .entry(device_id.to_string())
-            .or_insert(now_millis);
-        *entry = (*entry).max(now_millis);
+            .or_insert(stamp);
+        *entry = (*entry).max(stamp);
         repair_record(record);
         was_banned
     }

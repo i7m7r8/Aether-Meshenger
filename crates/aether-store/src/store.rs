@@ -655,6 +655,7 @@ impl Store {
     /// Path of the database file this store was opened from, as
     /// passed to [`Store::open`] or [`Store::open_with_passphrase`]
     /// (not canonicalised).
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }

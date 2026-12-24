@@ -471,7 +471,6 @@ impl Parser<'_> {
         Ok(())
     }
 
-    #[expect(clippy::too_many_lines)]
     fn import_shape(
         &mut self,
         name: &str,

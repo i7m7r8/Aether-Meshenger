@@ -1799,6 +1799,10 @@ pub fn notify_missed_call(
     video: bool,
     count: u32,
 ) {
+    if peer_id.trim().is_empty() && group_id.is_none() {
+        warn!("push: missed-call notification skipped: empty peer_id, no group");
+        return;
+    }
     // Mute / profile key: the group conversation, else the
     // caller's direct conversation when one exists.
     let conversation_id = group_id.or_else(|| {
@@ -1896,7 +1900,9 @@ pub fn incoming_call_action_matches(
     action_peer_id: &str,
     action_group_id: &str,
 ) -> bool {
-    ringing_peer_id == action_peer_id && ringing_group_id == action_group_id
+    !(action_peer_id.trim().is_empty() && action_group_id.trim().is_empty())
+        && ringing_peer_id == action_peer_id
+        && ringing_group_id == action_group_id
 }
 
 /// Gate of the incoming-call notification currently posted:
@@ -4323,6 +4329,9 @@ fn repost_locked_missed_call_notice(
 /// update; the request stays pending in the banner/list.
 #[cfg(target_os = "android")]
 fn repost_locked_contact_notice(state: &Arc<AppState>, peer_id: &str, conversation_id: &str) {
+    if peer_id.trim().is_empty() {
+        return;
+    }
     let name = crate::display_name_for(state, peer_id);
     let mut request = NotificationRequest::plain_with_kind(
         NotificationKind::ContactRequest,
@@ -4400,6 +4409,9 @@ fn contact_notification_action_current_resolved<'a>(
     room_redeemed: impl Fn(&str) -> bool,
     notification_conversation_id: &str,
 ) -> bool {
+    if raw_peer_id.trim().is_empty() {
+        return false;
+    }
     use aether_messaging::contact::ContactState;
     let entries: Vec<(&str, &aether_messaging::contact::ContactEntry)> =
         entries.into_iter().collect();

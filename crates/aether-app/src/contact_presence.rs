@@ -136,7 +136,7 @@ static CONTACT_BOOK_SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Forget every contact-book entry for one identity
 /// (canonical key, raw key, sibling-device alias keys):
 /// delete/unblock must not leave a surviving
-/// Accepted/PendingOutgoing/Declined row that replays
+/// `Accepted`/`PendingOutgoing`/`Declined` row that replays
 /// against the next genuine request. Persists the book.
 /// Returns how many entries were removed.
 pub fn forget_contact_book_identity(state: &AppState, peer_id: &str) -> usize {
@@ -2518,22 +2518,29 @@ pub(crate) fn room_redeem_effective_entry(
             .max_by_key(|entry| entry.2)
             .map(|entry| (entry.1, entry.2, entry.3))
     };
-    pick(&|entry| entry.0 && matches!(entry.1, ContactState::Accepted | ContactState::Blocked))
-        .or_else(|| pick(&|entry| entry.1 == ContactState::Blocked))
-        .or_else(|| {
-            pick(&|entry| {
-                entry.1 == ContactState::Declined
-                    && !room_issued_after_decline(room_created_millis, entry.2)
-            })
-        })
-        .or_else(|| {
-            pick(&|entry| entry.0 && entry.1 == ContactState::PendingIncoming)
-                .or_else(|| pick(&|entry| entry.0 && entry.1 == ContactState::PendingOutgoing))
-                .or_else(|| pick(&|entry| entry.1 == ContactState::PendingIncoming))
-                .or_else(|| pick(&|entry| entry.1 == ContactState::PendingOutgoing))
-        })
-        .or_else(|| pick(&|entry| entry.1 == ContactState::Accepted))
-        .or_else(|| pick(&|entry| entry.1 == ContactState::Declined))
+    if let Some(settled) =
+        pick(&|entry| entry.0 && matches!(entry.1, ContactState::Accepted | ContactState::Blocked))
+            .or_else(|| pick(&|entry| entry.1 == ContactState::Blocked))
+    {
+        return Some(settled);
+    }
+    // Declined vetoes only pending not newer than it: a
+    // fresh request after decline must surface Accept.
+    let declined = pick(&|entry| {
+        entry.1 == ContactState::Declined
+            && !room_issued_after_decline(room_created_millis, entry.2)
+    });
+    let pending = pick(&|entry| entry.0 && entry.1 == ContactState::PendingIncoming)
+        .or_else(|| pick(&|entry| entry.0 && entry.1 == ContactState::PendingOutgoing))
+        .or_else(|| pick(&|entry| entry.1 == ContactState::PendingIncoming))
+        .or_else(|| pick(&|entry| entry.1 == ContactState::PendingOutgoing));
+    match (pending, declined) {
+        (Some(pending), Some(declined)) if pending.1 <= declined.1 => Some(declined),
+        (Some(pending), _) => Some(pending),
+        (None, Some(declined)) => Some(declined),
+        (None, None) => pick(&|entry| entry.1 == ContactState::Accepted)
+            .or_else(|| pick(&|entry| entry.1 == ContactState::Declined)),
+    }
 }
 
 /// Snapshot every book entry belonging to `peer`'s identity
@@ -3715,6 +3722,9 @@ fn lock_notify_owed() -> std::sync::MutexGuard<'static, NotifyOwed> {
 /// cannot all bypass. Call only when the caller will
 /// actually notify a still-pending request.
 pub(crate) fn renotify_due(state: &AppState, peer_id: &str, now_millis: u64) -> bool {
+    if peer_id.trim().is_empty() {
+        return false;
+    }
     let canonical = state.session.canonical_identity(peer_id);
     let gate_due = duplicate_frame_gate(&format!("renotify|{canonical}"), now_millis);
     let owed = lock_notify_owed().owed.remove(&canonical);
@@ -3748,6 +3758,10 @@ pub(crate) fn repaint_duplicate_pending(
 /// One helper for the first arrival and the duplicate-request
 /// re-notify, so the two can never drift apart.
 pub fn notify_contact_request(state: &AppState, peer_id: &str, conversation_id: Uuid) {
+    if peer_id.trim().is_empty() {
+        warn!("contact-request notification skipped: empty peer_id");
+        return;
+    }
     let canonical = state.session.canonical_identity(peer_id);
     if !state
         .extra_settings
@@ -4300,7 +4314,6 @@ pub(crate) fn note_heartbeat_send_failed(state: &AppState, peer_id: &str) {
     }
 }
 
-#[expect(clippy::too_many_lines)] // one heartbeat pass; splitting hurts locality
 fn send_heartbeats(
     state: &AppState,
     only_peers: Option<&[String]>,

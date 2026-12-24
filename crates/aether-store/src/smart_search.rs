@@ -436,7 +436,7 @@ pub(crate) fn typo_index_variants(token: &str) -> Vec<String> {
 
 /// Deletion variants a query term looks up in the typo
 /// index: up to its edit budget. The deletion-variant
-/// theorem (SymSpell): two strings within `k` edits share
+/// theorem (`SymSpell`): two strings within `k` edits share
 /// a string obtainable by deleting at most `k` characters
 /// from each — delete the edited positions from both sides.
 /// So the union of these variants' posting lists nominates

@@ -38,9 +38,8 @@ use uuid::Uuid;
 
 use crate::{
     AppState, AppWindow, NodeRequest, StoryItem, avatar_index, display_name_for, format_file_size,
-    format_time, load_image_bytes, local_file_from_picked, localise_ui, now_millis,
-    outgoing_file_name, presence_for, run_in_background, run_picker_blocking, save_extra_settings,
-    strip_media_metadata_enabled, strip_outgoing_media, tr,
+    format_time, load_image_bytes, localise_ui, now_millis, outgoing_file_name, presence_for,
+    run_in_background, save_extra_settings, strip_media_metadata_enabled, strip_outgoing_media, tr,
 };
 
 /// App-state key in the encrypted store.
@@ -1064,15 +1063,10 @@ fn pick_and_stage_media(weak: &Weak<AppWindow>, state: &Arc<AppState>, caption: 
     run_in_background(
         weak.clone(),
         move || -> anyhow::Result<bool> {
-            let dialog = robius_file_picker::FileDialog::new().add_filter(
+            let local = crate::pick_one_file(Some((
                 "Photo or video",
                 &["jpg", "jpeg", "png", "webp", "gif", "mp4", "webm", "mov"],
-            );
-            let local = run_picker_blocking(|tx| {
-                dialog.pick_file(move |result| {
-                    let _ = tx.send(local_file_from_picked(result));
-                })
-            })?;
+            )))?;
             let Some(local) = local else {
                 return Ok(false);
             };

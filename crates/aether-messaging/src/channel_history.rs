@@ -406,6 +406,7 @@ pub fn serve_page(
 /// exactly as the receiver will validate them, so a serving
 /// admin never sends state the receiver must drop.
 #[allow(clippy::too_many_arguments)]
+#[must_use]
 pub fn serve_page_with_extras(
     state: &ChannelState,
     server: &str,

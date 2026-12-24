@@ -276,7 +276,7 @@ crates/aether-messaging/src/swarm_transport.rs	266
 crates/aether-messaging/src/sync_watermark.rs	342
 crates/aether-messaging/src/transfer.rs	686
 crates/aether-messaging/src/transfer_control.rs	788
-crates/aether-messaging/src/trust.rs	1001
+crates/aether-messaging/src/trust.rs	1261
 crates/aether-messaging/src/types.rs	188
 crates/aether-messaging/src/typing.rs	267
 crates/aether-messaging/src/unread_reminders.rs	128

@@ -1039,7 +1039,7 @@ impl CallSession {
 
     /// Fail from transport death / media error, including
     /// from Connected. Cause is preserved exactly
-    /// (`TransportLost` vs MediaError/MERROR).
+    /// (`TransportLost` vs `MediaError`/MERROR).
     pub fn fail_transport(&mut self, cause: CallCause) -> bool {
         self.fail_with(cause)
     }

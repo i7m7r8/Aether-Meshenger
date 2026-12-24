@@ -305,9 +305,9 @@ pub(crate) struct FirstContactState {
     /// (see `admit_discard_code`); 0 = none this boot.
     inbox_last_admit_discard_code: AtomicU64,
     /// Last first-contact wake outcome token code:
-    /// 0 never, 1 WAKE_PINGED, 2 WAKE_NO_ENDPOINT,
-    /// 3 WAKE_THROTTLED, 4 WAKE_FCM_NO_CREDENTIALS,
-    /// 5 WAKE_FAILED. Diagnostics token, no peer id.
+    /// 0 never, 1 `WAKE_PINGED`, 2 `WAKE_NO_ENDPOINT`,
+    /// 3 `WAKE_THROTTLED`, 4 `WAKE_FCM_NO_CREDENTIALS`,
+    /// 5 `WAKE_FAILED`. Diagnostics token, no peer id.
     last_wake_code: AtomicU64,
     last_wake_millis: AtomicU64,
     /// Verified invite bundles handed in by invite parsing
@@ -1236,12 +1236,17 @@ struct PendingDeposit {
     /// (keeper-exact shield): the keeper may shield its
     /// source only while THIS request is surfaced/terminal,
     /// never because a stale book entry for an older
-    /// request is PendingIncoming/Declined. `"frameless"`
+    /// request is `PendingIncoming`/Declined. `"frameless"`
     /// = source carried no contact frame (terminal by
     /// construction); empty = legacy keeper persisted
     /// before this binding (unprovable, heal re-ingests).
     #[serde(default)]
     source_request_id: String,
+    /// Exact request id sealed in payload; rotation makes
+    /// it stale (peer replay guard rejects old id forever).
+    /// "frameless" = handshake-only; empty = legacy.
+    #[serde(default)]
+    carried_request_id: String,
     /// Publish attempts so far (initial put + keeper
     /// republishes); drives slot rotation so a phase-locked
     /// slot collision / squatter on the deterministic slot
@@ -1271,6 +1276,31 @@ struct PendingDeposit {
     /// earns. 0 = not degraded.
     #[serde(default)]
     degraded_retry_after_millis: u64,
+}
+
+const FRAMELESS_CARRIED_REQUEST: &str = "frameless";
+
+fn carried_request_id_of(entry: Option<&aether_messaging::contact::ContactEntry>) -> String {
+    entry.map_or_else(
+        || FRAMELESS_CARRIED_REQUEST.to_string(),
+        |entry| entry.request_id.to_string(),
+    )
+}
+
+fn carried_request_stale(
+    carried_request_id: &str,
+    glare_back_deposit: bool,
+    book: Option<(ContactState, uuid::Uuid)>,
+) -> bool {
+    match book {
+        Some((ContactState::PendingOutgoing | ContactState::Accepted, request_id)) => {
+            carried_request_id != request_id.to_string()
+        }
+        _ => {
+            carried_request_id != FRAMELESS_CARRIED_REQUEST
+                && !(carried_request_id.is_empty() && glare_back_deposit)
+        }
+    }
 }
 
 /// Slot for publish attempt `attempt` of a `kind` deposit
@@ -2451,6 +2481,7 @@ pub(crate) fn persist_live_glare_back_deposit(
         publish_failures: 0,
         source_deposit_id_hex: live_glare_marker_source_id(peer_id, initiate_frame),
         source_request_id: String::new(),
+        carried_request_id: carried_request_id_of(entry.as_ref()),
         // No put yet: the keeper's first republish is
         // attempt 0 (base slot), due immediately.
         publish_attempts: 0,
@@ -3659,18 +3690,26 @@ async fn drive_pending_deposits(
             .lock()
             .ok()
             .and_then(|active| active.get(&target).copied());
-        let book_state = state
+        let book_entry = state
             .contact_book
             .lock()
             .ok()
-            .and_then(|book| book.state(&deposit.peer_id));
+            .and_then(|book| book.get(&deposit.peer_id).cloned());
+        let book_state = book_entry.as_ref().map(|entry| entry.state);
         let glare_eligible = is_glare_back_deposit(deposit)
             && deposit_recreation_eligible(book_state, state.session.has_session(&target), true)
             && !is_blocked(state, &deposit.peer_id);
         let recreation_due = deposit.expires_millis <= now
             || active_since.is_none_or(|since| deposit_recreation_due(since, now));
         let accept_missing = book_state == Some(ContactState::Accepted) && !deposit.carries_accept;
-        if glare_eligible && (recreation_due || accept_missing) {
+        let request_stale = carried_request_stale(
+            &deposit.carried_request_id,
+            is_glare_back_deposit(deposit),
+            book_entry
+                .as_ref()
+                .map(|entry| (entry.state, entry.request_id)),
+        );
+        if glare_eligible && (recreation_due || accept_missing || request_stale) {
             glare_recreate.push(deposit.clone());
             // Release the aged claim so recreation can
             // claim fresh; the persisted marker stays.
@@ -3695,6 +3734,7 @@ async fn drive_pending_deposits(
         let live = deposit.expires_millis > now
             && !redeem_missing
             && !accept_missing
+            && !request_stale
             && (!state.session.has_session(&target)
                 || book_state == Some(ContactState::PendingOutgoing))
             && active_since.is_some_and(|since| !deposit_recreation_due(since, now));
@@ -3702,6 +3742,7 @@ async fn drive_pending_deposits(
             let recreation_only = deposit.expires_millis > now
                 && !redeem_missing
                 && !accept_missing
+                && !request_stale
                 && (!state.session.has_session(&target)
                     || book_state == Some(ContactState::PendingOutgoing));
             if recreation_only {
@@ -4284,6 +4325,7 @@ async fn recreate_glare_deposit(
             publish_failures: 0,
             source_deposit_id_hex: marker.source_deposit_id_hex.clone(),
             source_request_id: marker.source_request_id.clone(),
+            carried_request_id: carried_request_id_of(entry.as_ref()),
             publish_attempts: 1,
             carries_room_redeem: room_redeem_json.is_some(),
             carries_accept: state
@@ -4984,7 +5026,7 @@ async fn create_deposit(
         };
     // Everything that can fail must fail BEFORE the pending
     // handshake is installed: contact frame, JSON encode,
-    // bundle sealability (probe seal with an oversized dummy
+    // bundle sealability (probe seal with an exact-size dummy
     // Initiate — validates signed-only bundle, signed-prekey
     // encapsulation and payload bound; the probe consumes
     // nothing, signed prekeys are reusable). Installing the
@@ -5028,7 +5070,16 @@ async fn create_deposit(
     // surfaces Accept pre-session. Fetched once, before the
     // probe, so the probe validates the exact payload.
     let room_redeem_json = crate::ephemeral_room_app::pending_redeem_frame_json(state, peer_id);
-    let probe_frame = aether_p2p::HandshakeFrame::Initiate(vec![0u8; 4096]).to_bytes();
+    // Exact Initiate payload lengths: msg1 4585 B; bundle
+    // arm adds the 4518 B signed-prekey trailer = 9103 B.
+    // A smaller probe passes the sealed-payload bound for
+    // contact JSON the real frame then exceeds, after
+    // establish installed the pending handshake.
+    let probe_payload_len = match &target {
+        DepositSealTarget::Bundle(_) => 9_103,
+        DepositSealTarget::HeldIdentity(_) => 4_585,
+    };
+    let probe_frame = aether_p2p::HandshakeFrame::Initiate(vec![0u8; probe_payload_len]).to_bytes();
     let probe = match &target {
         DepositSealTarget::Bundle(bundle) => seal_initiate_deposit_with_room_redeem(
             &identity,
@@ -5149,6 +5200,7 @@ async fn create_deposit(
             publish_failures: 0,
             source_deposit_id_hex: String::new(),
             source_request_id: String::new(),
+            carried_request_id: contact_frame.request_id.to_string(),
             // The initial put below is attempt 0 (base slot);
             // keeper republishes rotate from attempt 1.
             publish_attempts: 1,
@@ -6113,7 +6165,7 @@ async fn poll_and_ingest(
 
 /// Log + ledger + ingest one completed poll fetch (routine
 /// or archive). Every poll is logged, including empty
-/// ones: an all-not_found poll is the receiver-side proof
+/// ones: an all-`not_found` poll is the receiver-side proof
 /// the inbox was actually checked, and suppressing that
 /// line made a wedged inbox indistinguishable from an
 /// empty one in diagnostics.
@@ -7503,6 +7555,7 @@ async fn deposit_glare_initiate(
         // publish await), not only on a confirmed store.
         source_deposit_id_hex: source_deposit_id_hex.to_string(),
         source_request_id: source_request_id.clone(),
+        carried_request_id: carried_request_id_of(entry.as_ref()),
         publish_attempts: 1,
         carries_room_redeem: room_redeem_json.is_some(),
         carries_accept: state
@@ -8563,6 +8616,7 @@ mod tests {
             publish_failures: 2,
             source_deposit_id_hex: String::new(),
             source_request_id: String::new(),
+            carried_request_id: String::new(),
             publish_attempts: 1,
             carries_room_redeem: false,
             carries_accept: false,
@@ -8921,6 +8975,7 @@ mod tests {
             publish_failures: 0,
             source_deposit_id_hex: String::new(),
             source_request_id: String::new(),
+            carried_request_id: String::new(),
             publish_attempts: 0,
             carries_room_redeem: false,
             carries_accept: false,
@@ -9432,7 +9487,7 @@ mod tests {
 
     /// Keeper-exact shield: ownership holds only while
     /// the keeper's bound source request surfaced/settled
-    /// exact. A stale PendingIncoming/Declined naming an
+    /// exact. A stale `PendingIncoming`/Declined naming an
     /// older request (drop 20), an unsurfaced peer
     /// (drop 19), and a legacy unbound keeper all stay
     /// unshielded so poll re-ingests and surfaces.
@@ -9520,6 +9575,7 @@ mod tests {
             publish_failures: 0,
             source_deposit_id_hex: source.into(),
             source_request_id: exact_id.clone(),
+            carried_request_id: String::new(),
             publish_attempts: 1,
             carries_room_redeem: false,
             carries_accept: false,

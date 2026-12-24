@@ -805,7 +805,7 @@ impl ContactBook {
 
     /// Forget one entry entirely (delete / unblock): a later
     /// genuine request must surface as fresh, never replay
-    /// against a surviving Accepted/PendingOutgoing/Declined
+    /// against a surviving `Accepted`/`PendingOutgoing`/`Declined`
     /// row. Returns true when an entry was removed.
     pub fn forget(&mut self, peer_id: &str) -> bool {
         self.entries.remove(peer_id).is_some()
@@ -813,10 +813,10 @@ impl ContactBook {
 
     /// Explicit re-add of a still-pending outgoing request:
     /// rotate the request id. A silent decline on the peer
-    /// leaves this side PendingOutgoing forever, and the
+    /// leaves this side `PendingOutgoing` forever, and the
     /// peer's exact-id replay guard rejects the old id
     /// forever; only a fresh id can surface again. Other
-    /// states return `None` (Accepted heals, Declined
+    /// states return `None` (`Accepted` heals, `Declined`
     /// already mints fresh in `request_with_conversation`).
     pub fn rotate_pending_outgoing(
         &mut self,

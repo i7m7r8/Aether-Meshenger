@@ -502,7 +502,6 @@ fn sim_gate_room_redeem_burns_surfaces_accept_deposit_message_both_ways() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines)]
 fn sim_gate_room_accept_sessionless_deposit_message_both_ways() {
     let (fake, store) = shared_store();
     let mut issuer = Instance::new();

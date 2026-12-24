@@ -92,7 +92,7 @@
 //!   Stereo placement, not HRTF; headphones territory.
 //! - Mesh VPN (`vpn.rs`): TUN routing core, per-peer
 //!   AEAD-sealed datagrams, anti-spoof + replay rejection.
-//!   Platform TUN/VpnService glue lives in the app.
+//!   Platform TUN/`VpnService` glue lives in the app.
 
 pub mod adaptive;
 #[allow(unsafe_code)] // Android MediaCodec JNI/FFI; audited boundary

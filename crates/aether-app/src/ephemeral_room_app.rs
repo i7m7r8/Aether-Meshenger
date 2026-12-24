@@ -35,9 +35,21 @@ use crate::{
 
 const APP_STATE_ROOM_BOOK: &str = "ephemeral_room_book";
 
-/// In-memory issuer book, loaded once from the encrypted
-/// store (token hashes only — see the core module).
-static BOOK: Mutex<Option<EphemeralRoomBook>> = Mutex::new(None);
+/// Cached issuer book tagged with store instance +
+/// app-state generation (token hashes only). A different
+/// store or any app-state write since misses and reloads,
+/// so a foreign/stale book is never served or saved back.
+struct BookSlot {
+    store_instance_id: u64,
+    app_state_generation: u64,
+    book: EphemeralRoomBook,
+}
+impl BookSlot {
+    fn key(&self) -> (u64, u64) {
+        (self.store_instance_id, self.app_state_generation)
+    }
+}
+static BOOK: Mutex<Option<BookSlot>> = Mutex::new(None);
 
 /// Serialises room-book mutation+persist so a cloned
 /// snapshot can be written after the `BOOK` lock drops
@@ -45,18 +57,26 @@ static BOOK: Mutex<Option<EphemeralRoomBook>> = Mutex::new(None);
 /// an older clone overwriting a newer save.
 static BOOK_PERSIST_LOCK: Mutex<()> = Mutex::new(());
 
-fn load_book_locked(state: &AppState, guard: &mut Option<EphemeralRoomBook>) -> bool {
-    if guard.is_some() {
-        return true;
+fn load_book_locked(state: &AppState, guard: &mut Option<BookSlot>) -> Option<(u64, u64)> {
+    let key = (
+        state.store.instance_id(),
+        state.store.app_state_generation(),
+    );
+    if guard.as_ref().is_some_and(|slot| slot.key() == key) {
+        return Some(key);
     }
     match state.store.get_app_state(APP_STATE_ROOM_BOOK) {
         Ok(book) => {
-            *guard = Some(book.unwrap_or_default());
-            true
+            *guard = Some(BookSlot {
+                store_instance_id: key.0,
+                app_state_generation: key.1,
+                book: book.unwrap_or_default(),
+            });
+            Some(key)
         }
         Err(e) => {
             warn!("ephemeral room book unreadable ({e}); refusing to use/overwrite");
-            false
+            None
         }
     }
 }
@@ -68,14 +88,14 @@ fn transact_book<R>(
     let _persist_guard = BOOK_PERSIST_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let base = {
+    let (base_key, base) = {
         let mut guard = BOOK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !load_book_locked(state, &mut guard) {
+        let Some(key) = load_book_locked(state, &mut guard) else {
             return Err("room book unavailable".to_string());
-        }
-        guard.as_ref().expect("loaded").clone()
+        };
+        (key, guard.as_ref().expect("loaded").book.clone())
     };
     let mut next = base.clone();
     let result = f(&mut next);
@@ -89,9 +109,16 @@ fn transact_book<R>(
             warn!("ephemeral room book could not be persisted: {e}");
             e.to_string()
         })?;
+    // Tag base_generation + 1 (our put bumps once): any
+    // interleaved app-state write then mismatches and the
+    // next access reloads instead of serving stale.
     *BOOK
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(next);
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(BookSlot {
+        store_instance_id: base_key.0,
+        app_state_generation: base_key.1.saturating_add(1),
+        book: next,
+    });
     Ok(result)
 }
 
@@ -146,7 +173,11 @@ pub fn redeem_settled(state: &AppState, room_id: Uuid, peer: &str) -> bool {
         };
         match record.state {
             EphemeralRoomState::Revoked => true,
-            EphemeralRoomState::Active => now >= record.expires_millis,
+            EphemeralRoomState::Active => {
+                now >= record
+                    .expires_millis
+                    .saturating_add(aether_messaging::ephemeral_room::ROOM_REDEEM_GRACE_MILLIS)
+            }
             EphemeralRoomState::Redeemed => {
                 let Some(redeemer) = record.redeemed_by.as_deref() else {
                     return true;
@@ -186,7 +217,7 @@ fn with_book_read<R>(state: &AppState, f: impl FnOnce(&EphemeralRoomBook) -> R) 
     let mut guard = BOOK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    load_book_locked(state, &mut guard).then(|| f(guard.as_ref().expect("loaded")))
+    load_book_locked(state, &mut guard).map(|_| f(&guard.as_ref().expect("loaded").book))
 }
 
 /// The permanent invite, remembered when the first room QR

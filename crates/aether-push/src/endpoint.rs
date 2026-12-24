@@ -566,14 +566,13 @@ mod tests {
 
     #[test]
     fn invite_segment_round_trip() {
-        for endpoint in [PushEndpoint::UnifiedPush { url: UP_URL.into() }] {
-            let segment = endpoint.to_invite_segment().unwrap();
-            assert!(!segment.contains(';') && !segment.contains(':') && !segment.contains('/'));
-            assert_eq!(
-                PushEndpoint::from_invite_segment(&segment).unwrap(),
-                endpoint
-            );
-        }
+        let endpoint = PushEndpoint::UnifiedPush { url: UP_URL.into() };
+        let segment = endpoint.to_invite_segment().unwrap();
+        assert!(!segment.contains(';') && !segment.contains(':') && !segment.contains('/'));
+        assert_eq!(
+            PushEndpoint::from_invite_segment(&segment).unwrap(),
+            endpoint
+        );
     }
 
     #[test]

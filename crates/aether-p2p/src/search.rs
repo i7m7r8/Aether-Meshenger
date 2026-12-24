@@ -4,7 +4,7 @@
 //! This is the search box behind "find a peer by endpoint id": the
 //! user pastes or types an endpoint id (64 hex characters), and this
 //! module resolves it through the existing [`DhtDiscovery`] — the
-//! same signed-pkarr lookup [`Node::find_peer`] uses — to a dialable
+//! same signed-pkarr lookup `Node::find_peer` uses — to a dialable
 //! address, plus the peer's push endpoint when they published one
 //! (see `aether-push`). There is no central directory and no server
 //! anywhere in this path: the DHT holds signed address records, the
@@ -16,11 +16,10 @@
 //! error the UI has to explain. Callers that need to distinguish
 //! "no record" from "DHT unreachable" should call
 //! [`DhtDiscovery::lookup_with_timeout`] directly and read the
-//! [`DhtLookup`] outcome; this module is the "give me the peer or
+//! `DhtLookup` outcome; this module is the "give me the peer or
 //! nothing" convenience layer for the search UI.
 //!
-//! [`Node::find_peer`]: crate::node::Node::find_peer
-//! [`DhtLookup`]: crate::dht::DhtLookup
+//! (`crate::node::Node::find_peer`, `crate::dht::DhtLookup`)
 
 use std::str::FromStr as _;
 use std::time::Duration;

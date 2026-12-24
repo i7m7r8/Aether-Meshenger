@@ -161,7 +161,8 @@ public class WakeService extends Service {
         }
         handler.removeCallbacks(stop);
         handler.postDelayed(stop, HOLD_MILLIS);
-        if (!callWake && !PushNotifications.isRustAlive()) {
+        boolean rustAlive = PushNotifications.isRustAlive();
+        if (!callWake && !rustAlive) {
             // Persistent accept surface for a killed /
             // background receiver: background activity launch
             // is silently refused on many builds (no
@@ -180,7 +181,13 @@ public class WakeService extends Service {
             // only duplicate the Accept surface.
             GmsPushReceiver.postGenericNotification(this);
         }
-        launchApp();
+        // Hold decoupled from launch: warm Rust already took
+        // the ping via natives; launching would only yank UI
+        // forward on an unauthenticated ping. Cold launch is
+        // how Rust starts (sole entry is the activity).
+        if (!rustAlive) {
+            launchApp();
+        }
         return START_NOT_STICKY;
     }
 
