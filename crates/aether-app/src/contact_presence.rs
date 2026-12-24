@@ -25,8 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState, AppWindow, NodeRequest, PendingContactItem, avatar_index, avatar_initial,
-    display_name_for, ensure_conversation, format_time, is_bn, now_millis, patch_chat_presence,
-    refresh_chat_list_only, refresh_contacts, refresh_folder_tabs, refresh_messages, tr,
+    display_name_for, ensure_conversation, format_time, is_bn, now_millis, patch_chat_presence, tr,
 };
 
 /// App-state keys in the encrypted store; the legacy file
@@ -285,49 +284,103 @@ pub fn badge_for_status(
     })
 }
 
-/// Tri-state badge for one peer, privacy-gated exactly like
-/// [`presence_label`].
-pub fn presence_badge(state: &AppState, peer_id: &str) -> Option<PresenceBadge> {
-    let now = now_millis();
-    let privacy = presence_privacy(state);
-    let eligible = peer_presence_eligible(state, peer_id);
-    // slice10: rendering a badge is visibility demand for the
-    // announcement poller (leased, refcounted book). Hidden
-    // demands and polls nothing.
-    if privacy.may_see(eligible)
-        && let Ok(mut book) = announcement_book().lock()
-    {
-        book.demand.touch_visible(peer_id, now);
-    }
-    let status = state
-        .presence_tracker
-        .lock()
-        .ok()?
-        .status_with_privacy(peer_id, now, privacy, eligible);
-    let last_seen = if let PresenceStatus::LastSeen(millis) = status {
-        last_seen_label(state, millis, now)
-    } else {
-        String::new()
-    };
-    let base = badge_for_status(
-        status,
-        tr(state, "online", "অনলাইন"),
-        tr(state, "away", "দূরে"),
-        &last_seen,
-    )
-    .or_else(|| {
-        // slice10: announcement layer under the heartbeat.
-        // Everyone is real here: a non-contact's announcement
-        // renders under Everyone, never under ContactsOnly,
-        // and never as "online" (coarse epoch presence).
-        let freshness = if privacy.may_see(eligible) {
-            announcement_freshness(peer_id).filter(|freshness| freshness.fresh)
-        } else {
-            None
+/// Once-per-refresh presence inputs. The chat/contact row
+/// loops used to call [`presence_badge`] per row, and every
+/// call re-read privacy, re-ran eligibility twice (badge +
+/// note, each reloading trust/safety books through
+/// `gate_open`), re-locked the tracker and announcement
+/// book, and decrypted the whole presence-notes blob —
+/// O(rows) encrypted-store work on the UI thread inside
+/// every accept/startup repaint cascade. A snapshot loads
+/// each input once; eligibility is still derived per peer
+/// exactly once (its trust-gate semantics are unchanged).
+struct PresenceSnapshot {
+    now: u64,
+    privacy: PresencePrivacy,
+    tracker: PresenceTracker,
+    notes: HashMap<String, StoredNote>,
+    freshness: HashMap<String, AnnouncementFreshness>,
+}
+
+impl PresenceSnapshot {
+    fn load(state: &AppState, visible: &[(&str, bool)]) -> Option<Self> {
+        let now = now_millis();
+        let privacy = presence_privacy(state);
+        // slice10: rendering a badge is visibility demand for
+        // the announcement poller (leased, refcounted book).
+        // Hidden demands and polls nothing. One lock for the
+        // whole list, and the freshness map is cloned under
+        // the same lock with verdicts aged exactly as
+        // `announcement_freshness` ages them.
+        let freshness = match announcement_book().lock() {
+            Ok(mut book) => {
+                for (peer_id, eligible) in visible {
+                    if privacy.may_see(*eligible) {
+                        book.demand.touch_visible(peer_id, now);
+                    }
+                }
+                book.freshness
+                    .iter()
+                    .map(|(peer_id, freshness)| {
+                        let mut freshness = *freshness;
+                        freshness.fresh = book.is_fresh(peer_id)
+                            && !announcement_age_out(freshness.last_round_millis, now);
+                        (peer_id.clone(), freshness)
+                    })
+                    .collect()
+            }
+            Err(_) => HashMap::new(),
         };
-        if let Some(freshness) = freshness {
-            // Age from the last epoch sighting, so "active
-            // recently" never implies fresher than measured.
+        Some(Self {
+            now,
+            privacy,
+            tracker: state.presence_tracker.lock().ok()?.clone(),
+            notes: load_notes(state),
+            freshness,
+        })
+    }
+
+    fn note_for(&self, state: &AppState, peer_id: &str, eligible: bool) -> Option<String> {
+        if !self.privacy.may_see(eligible) {
+            return None;
+        }
+        let canonical = state.session.canonical_identity(peer_id);
+        let stored = self
+            .notes
+            .get(&canonical)
+            .or_else(|| self.notes.get(peer_id))?;
+        if self.now.saturating_sub(stored.received_millis) > PRESENCE_NOTE_TTL_MILLIS {
+            return None;
+        }
+        (!stored.note.is_empty()).then(|| stored.note.clone())
+    }
+
+    fn badge(&self, state: &AppState, peer_id: &str, eligible: bool) -> Option<PresenceBadge> {
+        let now = self.now;
+        let status = self
+            .tracker
+            .status_with_privacy(peer_id, now, self.privacy, eligible);
+        let last_seen = if let PresenceStatus::LastSeen(millis) = status {
+            last_seen_label(state, millis, now)
+        } else {
+            String::new()
+        };
+        let base = badge_for_status(
+            status,
+            tr(state, "online", "অনলাইন"),
+            tr(state, "away", "দূরে"),
+            &last_seen,
+        )
+        .or_else(|| {
+            // slice10: announcement layer under the heartbeat.
+            let freshness = if self.privacy.may_see(eligible) {
+                self.freshness
+                    .get(peer_id)
+                    .copied()
+                    .filter(|freshness| freshness.fresh)
+            } else {
+                None
+            }?;
             let age_mins = now.saturating_sub(freshness.last_seen_millis()) / 60_000;
             let label = if age_mins == 0 {
                 tr(state, "active recently", "সম্প্রতি সক্রিয়").to_string()
@@ -341,29 +394,60 @@ pub fn presence_badge(state: &AppState, peer_id: &str) -> Option<PresenceBadge> 
                 a11y_label: label.clone(),
                 label,
             })
-        } else {
-            None
+        });
+        // slice10: presence note appended to the header label,
+        // privacy-gated; a fresh note alone still renders.
+        match (base, self.note_for(state, peer_id, eligible)) {
+            (Some(mut badge), Some(note)) => {
+                use std::fmt::Write as _;
+                let _ = write!(badge.label, " \u{b7} {note}");
+                badge.a11y_label.clone_from(&badge.label);
+                Some(badge)
+            }
+            (Some(badge), None) => Some(badge),
+            (None, Some(note)) => Some(PresenceBadge {
+                state: "offline",
+                a11y_label: note.clone(),
+                label: note,
+            }),
+            (None, None) => None,
         }
-    });
-    // slice10: presence note appended to the header label,
-    // privacy-gated; a fresh note alone still renders.
-    let note = presence_note_for(state, peer_id);
-    match (base, note) {
-        (Some(mut badge), Some(note)) => {
-            use std::fmt::Write as _;
-
-            let _ = write!(badge.label, " \u{b7} {note}");
-            badge.a11y_label.clone_from(&badge.label);
-            Some(badge)
-        }
-        (Some(badge), None) => Some(badge),
-        (None, Some(note)) => Some(PresenceBadge {
-            state: "offline",
-            a11y_label: note.clone(),
-            label: note,
-        }),
-        (None, None) => None,
     }
+}
+
+/// Tri-state badge for one peer, privacy-gated exactly like
+/// [`presence_label`].
+pub fn presence_badge(state: &AppState, peer_id: &str) -> Option<PresenceBadge> {
+    let eligible = peer_presence_eligible(state, peer_id);
+    PresenceSnapshot::load(state, &[(peer_id, eligible)])?.badge(state, peer_id, eligible)
+}
+
+/// Badges for many peers from one snapshot (chat/contact
+/// rows, presence patch-all). Duplicate ids derive once.
+#[must_use]
+pub fn presence_badges(
+    state: &AppState,
+    peer_ids: &[String],
+) -> HashMap<String, Option<PresenceBadge>> {
+    let mut eligible: HashMap<&str, bool> = HashMap::new();
+    for peer_id in peer_ids {
+        eligible
+            .entry(peer_id.as_str())
+            .or_insert_with(|| peer_presence_eligible(state, peer_id));
+    }
+    let visible: Vec<(&str, bool)> = eligible.iter().map(|(id, e)| (*id, *e)).collect();
+    let Some(snapshot) = PresenceSnapshot::load(state, &visible) else {
+        return peer_ids.iter().map(|id| (id.clone(), None)).collect();
+    };
+    eligible
+        .into_iter()
+        .map(|(peer_id, eligible)| {
+            (
+                peer_id.to_string(),
+                snapshot.badge(state, peer_id, eligible),
+            )
+        })
+        .collect()
 }
 
 /// slice1: per-device presence refcount. Presence is
@@ -2175,23 +2259,34 @@ fn resolve_actionable_key(state: &AppState, raw: &str, canonical: &str) -> Strin
     // One snapshot under one lock: key -> state for every
     // entry. `room_redeemed_by` takes the room-book lock,
     // never the contact-book lock, so it runs after.
-    let snapshot: Vec<(String, Option<ContactState>)> = state.contact_book.lock().map_or_else(
-        |_| Vec::new(),
-        |book| {
-            book.keys()
-                .into_iter()
-                .map(|key| {
-                    let entry_state = book.state(&key);
-                    (key, entry_state)
-                })
-                .collect()
-        },
-    );
+    let snapshot: Vec<(String, Option<ContactState>, bool)> =
+        state.contact_book.lock().map_or_else(
+            |_| Vec::new(),
+            |book| {
+                book.keys()
+                    .into_iter()
+                    .map(|key| {
+                        let entry = book.get(&key);
+                        (
+                            key,
+                            entry.map(|entry| entry.state),
+                            entry.is_some_and(|entry| entry.crossed_incoming),
+                        )
+                    })
+                    .collect()
+            },
+        );
     let state_of = |key: &str| {
         snapshot
             .iter()
-            .find(|(candidate, _)| candidate == key)
-            .and_then(|(_, entry_state)| *entry_state)
+            .find(|(candidate, _, _)| candidate == key)
+            .and_then(|(_, entry_state, _)| *entry_state)
+    };
+    let crossed_of = |key: &str| {
+        snapshot
+            .iter()
+            .find(|(candidate, _, _)| candidate == key)
+            .is_some_and(|(_, _, crossed)| *crossed)
     };
     if matches!(
         state_of(canonical),
@@ -2201,8 +2296,11 @@ fn resolve_actionable_key(state: &AppState, raw: &str, canonical: &str) -> Strin
     }
     let actionable = |key: &str| match state_of(key) {
         Some(ContactState::PendingIncoming) => true,
+        // Crossed marker (their request arrived while ours
+        // was outgoing) or room redeem: both owe an
+        // explicit Accept/Decline tap.
         Some(ContactState::PendingOutgoing) => {
-            crate::ephemeral_room_app::room_redeemed_by(state, key)
+            crossed_of(key) || crate::ephemeral_room_app::room_redeemed_by(state, key)
         }
         _ => false,
     };
@@ -2213,7 +2311,7 @@ fn resolve_actionable_key(state: &AppState, raw: &str, canonical: &str) -> Strin
         return raw.to_string();
     }
     let mut crossed_alias: Option<String> = None;
-    for (key, entry_state) in &snapshot {
+    for (key, entry_state, crossed) in &snapshot {
         if key == canonical || key == raw {
             continue;
         }
@@ -2224,7 +2322,7 @@ fn resolve_actionable_key(state: &AppState, raw: &str, canonical: &str) -> Strin
             Some(ContactState::PendingIncoming) => return key.clone(),
             Some(ContactState::PendingOutgoing)
                 if crossed_alias.is_none()
-                    && crate::ephemeral_room_app::room_redeemed_by(state, key) =>
+                    && (*crossed || crate::ephemeral_room_app::room_redeemed_by(state, key)) =>
             {
                 crossed_alias = Some(key.clone());
             }
@@ -2255,11 +2353,15 @@ pub fn accept_contact(state: &Arc<AppState>, peer_id: &str) -> anyhow::Result<()
     let canonical = state.session.canonical_identity(peer_id);
     let peer_id = resolve_actionable_key(state, peer_id, &canonical);
     let peer_id = peer_id.as_str();
-    let crossed_redeem = state
-        .contact_book
-        .lock()
-        .is_ok_and(|book| book.state(peer_id) == Some(ContactState::PendingOutgoing))
-        && crate::ephemeral_room_app::room_redeemed_by(state, peer_id);
+    // Crossed marker entries transition via the plain
+    // accept path (smaller-pair converge / peer-pair decline
+    // binding in the book); only a marker-less redeemed
+    // room entry needs the redeemed-crossed transition.
+    let crossed_redeem = state.contact_book.lock().is_ok_and(|book| {
+        book.get(peer_id).is_some_and(|entry| {
+            entry.state == ContactState::PendingOutgoing && !entry.crossed_incoming
+        })
+    }) && crate::ephemeral_room_app::room_redeemed_by(state, peer_id);
     let frame = {
         let mut book = state
             .contact_book
@@ -2327,11 +2429,15 @@ pub fn decline_contact(state: &AppState, peer_id: &str) -> anyhow::Result<()> {
     let canonical = state.session.canonical_identity(peer_id);
     let peer_id = resolve_actionable_key(state, peer_id, &canonical);
     let peer_id = peer_id.as_str();
-    let crossed_redeem = state
-        .contact_book
-        .lock()
-        .is_ok_and(|book| book.state(peer_id) == Some(ContactState::PendingOutgoing))
-        && crate::ephemeral_room_app::room_redeemed_by(state, peer_id);
+    // Crossed marker entries transition via the plain
+    // decline path (smaller-pair converge / peer-pair decline
+    // binding in the book); only a marker-less redeemed
+    // room entry needs the redeemed-crossed transition.
+    let crossed_redeem = state.contact_book.lock().is_ok_and(|book| {
+        book.get(peer_id).is_some_and(|entry| {
+            entry.state == ContactState::PendingOutgoing && !entry.crossed_incoming
+        })
+    }) && crate::ephemeral_room_app::room_redeemed_by(state, peer_id);
     let frame = {
         let mut book = state
             .contact_book
@@ -2935,11 +3041,13 @@ fn on_contact_outcome(
                         let _ = send_contact_frame(state, &peer_id, &accept);
                         spawn_contact_frame_watcher(state, &peer_id, &accept);
                     }
-                } else if state
-                    .contact_book
-                    .lock()
-                    .is_ok_and(|book| book.state(&peer_id) == Some(ContactState::PendingIncoming))
-                    && duplicate_frame_gate(&format!("renotify|{peer_id}"), now_millis())
+                } else if state.contact_book.lock().is_ok_and(|book| {
+                    book.get(&peer_id).is_some_and(|entry| {
+                        entry.state == ContactState::PendingIncoming
+                            || (entry.state == ContactState::PendingOutgoing
+                                && entry.crossed_incoming)
+                    })
+                }) && duplicate_frame_gate(&format!("renotify|{peer_id}"), now_millis())
                 {
                     notify_contact_request(state, &peer_id, frame.conversation_id);
                     crate::warm_pool_app::schedule_punch(
@@ -2967,30 +3075,28 @@ fn refresh_ui(state: &Arc<AppState>, weak: Option<&Weak<AppWindow>>) {
     // urgent-rx: no window = no repaint; book/notification
     // already applied from stored state.
     let Some(weak) = weak else { return };
-    let weak = weak.clone();
-    let state = state.clone();
-    let _ = slint::invoke_from_event_loop(move || {
-        if let Some(app) = weak.upgrade() {
-            // Contact outcomes change the chat list, folder
-            // counts (accepted = new conversation), contacts
-            // and pending requests — not stories, the node
-            // pill or the pinned bar.
-            refresh_chat_list_only(&app, &state);
-            refresh_folder_tabs(&app, &state);
-            refresh_contacts(&app, &state);
-            refresh_pending_contacts(&app, &state);
-            // A redeemed room's Accept row derives from the
-            // same book state; keep it in sync with the
-            // pending list on every contact outcome.
-            crate::ephemeral_room_app::refresh_rooms(&app, &state);
-            // Slice5: the open room's mode derives from the
-            // book too — a request arriving (or an accept
-            // landing) while that room is open must swap its
-            // bottom panel to/from the Accept row live, not
-            // only after leaving and re-entering the chat.
-            refresh_messages(&app, &state);
-        }
-    });
+    // Coalesced through the UI-refresh scheduler: a burst
+    // of contact outcomes (or an outcome plus the accept
+    // tap's own repaint) merges into one drain instead of
+    // queueing back-to-back full rebuilds on the UI thread.
+    // Contact outcomes change the chat list, folder counts
+    // (accepted = new conversation), contacts and pending
+    // requests (contacts rebuilds pending) — not stories,
+    // the node pill or the pinned bar. Rooms: a redeemed
+    // room's Accept row derives from the same book state.
+    // Messages: the open room's mode derives from the book
+    // too — a request arriving (or an accept landing)
+    // while that room is open must swap its bottom panel
+    // to/from the Accept row live.
+    crate::schedule_ui_refresh(
+        state,
+        weak,
+        crate::ui_refresh::CHAT_LIST
+            | crate::ui_refresh::FOLDERS
+            | crate::ui_refresh::CONTACTS
+            | crate::ui_refresh::ROOMS
+            | crate::ui_refresh::MESSAGES,
+    );
 }
 
 /// Actionable pending surfaces from a book snapshot,
@@ -3025,7 +3131,9 @@ fn pending_surface_entries(
         let rank = match entry.state {
             ContactState::PendingIncoming if key == &canonical => 0,
             ContactState::PendingIncoming => 1,
-            ContactState::PendingOutgoing if redeemed(key) || redeemed(&canonical) => {
+            ContactState::PendingOutgoing
+                if entry.crossed_incoming || redeemed(key) || redeemed(&canonical) =>
+            {
                 if key == &canonical { 2 } else { 3 }
             }
             _ => continue,
@@ -4396,6 +4504,7 @@ mod tests {
                 updated_millis: updated,
                 peer_request_id: None,
                 peer_conversation_id: None,
+                crossed_incoming: false,
             }
         };
         let canonical_of = |key: &str| match key {
@@ -4428,13 +4537,19 @@ mod tests {
             ),
             // Duplicate alias incoming for bob dedupes.
             ("bob".into(), entry("bob", ContactState::PendingIncoming, 9)),
+            // Crossed marker (no room redeem) surfaces too.
+            ("erin".into(), {
+                let mut crossed = entry("erin", ContactState::PendingOutgoing, 40);
+                crossed.crossed_incoming = true;
+                crossed
+            }),
         ];
         let surfaces = pending_surface_entries(&snapshot, canonical_of, |key| key == "alice");
         let ids: Vec<&str> = surfaces.iter().map(|(id, _)| id.as_str()).collect();
         assert_eq!(
             ids,
-            ["bob", "alice"],
-            "oldest first, deduped, settled hidden"
+            ["bob", "alice", "erin"],
+            "oldest first, deduped, settled hidden, crossed marker surfaces"
         );
         // Canonical incoming preferred over alias for bob.
         assert_eq!(surfaces[0].1.peer_id, "bob");

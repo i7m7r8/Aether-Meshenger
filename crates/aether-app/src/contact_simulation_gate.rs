@@ -119,6 +119,15 @@ impl Instance {
             .and_then(|book| book.state(peer_id))
     }
 
+    fn crossed_incoming(&self, peer_id: &str) -> bool {
+        self.state
+            .contact_book
+            .lock()
+            .ok()
+            .and_then(|book| book.get(peer_id).map(|entry| entry.crossed_incoming))
+            .unwrap_or(false)
+    }
+
     fn has_session(&self, peer_id: &str) -> bool {
         self.state.session.has_session(peer_id)
     }
@@ -330,13 +339,16 @@ fn sim_gate_invite_glare_deposit_only_accept_message_both_ways() {
     );
     assert!(fake.stats().stored_puts > 0, "fake DHT stored deposits");
 
-    // Accept: crossed consent may already have accepted both
-    // sides when the request frames surfaced; any side still
-    // pending-incoming accepts explicitly via deposit.
-    if a.contact_state(&b_id) == Some(ContactState::PendingIncoming) {
+    // Accept: crossed requests no longer auto-accept; the
+    // surfaced marker (or a plain pending-incoming) owes an
+    // explicit Accept tap, modelled via deposit. Neither
+    // side may read Accepted before that tap.
+    assert_ne!(a.contact_state(&b_id), Some(ContactState::Accepted));
+    assert_ne!(b.contact_state(&a_id), Some(ContactState::Accepted));
+    if a.contact_state(&b_id) == Some(ContactState::PendingIncoming) || a.crossed_incoming(&b_id) {
         accept_via_deposit(&mut a, &mut b, &store);
     }
-    if b.contact_state(&a_id) == Some(ContactState::PendingIncoming) {
+    if b.contact_state(&a_id) == Some(ContactState::PendingIncoming) || b.crossed_incoming(&a_id) {
         accept_via_deposit(&mut b, &mut a, &store);
     }
     // Crossed accept: one side already Accepted via the

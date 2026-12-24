@@ -289,6 +289,88 @@ fn acks_in_flight() -> &'static Mutex<HashSet<AckClaim>> {
     IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+/// Negative cache for deposits whose ingest was
+/// Refused/Retry (or whose payload fetch failed):
+/// message id -> (attempts, retry-after millis,
+/// mailbox gate was open when noted). Without it a
+/// gate-refused/malformed/held deposit was re-fetched
+/// and re-ingested on every 4 s burst poll until
+/// expiry — media re-downloaded the whole file each
+/// round — saturating the 2-4 Tokio workers and
+/// re-forming the same wedge after every reopen.
+/// Memory-only by design (like the ack claims): a
+/// restart retries once immediately, then backs off
+/// again; nothing is acked or deduped here, so no
+/// mail can be lost by this cache, only delayed.
+/// A deposit noted while the accepted-contact gate
+/// was closed becomes due the moment the gate opens
+/// (accept), so acceptance never waits out a backoff.
+type RefusedEntry = (u32, u64, bool);
+
+fn refused_deposits() -> &'static Mutex<std::collections::HashMap<Uuid, RefusedEntry>> {
+    static REFUSED: std::sync::OnceLock<Mutex<std::collections::HashMap<Uuid, RefusedEntry>>> =
+        std::sync::OnceLock::new();
+    REFUSED.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Backoff after the `attempts`-th refusal: 15 s
+/// doubling to an 8-minute cap. Pure for tests.
+fn refused_backoff_millis(attempts: u32) -> u64 {
+    15_000u64 << attempts.saturating_sub(1).min(5)
+}
+
+/// Whether a deposit may be fetched again now. Due
+/// when never refused, when its backoff elapsed, or
+/// when it was refused behind a closed mailbox gate
+/// that has since opened.
+fn refused_retry_due(message_id: Uuid, gate_open: bool, now: u64) -> bool {
+    let Ok(mut guard) = refused_deposits().lock() else {
+        return true;
+    };
+    match guard.get(&message_id) {
+        None => true,
+        Some(&(_, retry_after, gate_open_at_note)) => {
+            if gate_open && !gate_open_at_note {
+                guard.remove(&message_id);
+                true
+            } else {
+                now >= retry_after
+            }
+        }
+    }
+}
+
+fn note_refused_deposit(message_id: Uuid, gate_open: bool, now: u64) {
+    if let Ok(mut guard) = refused_deposits().lock() {
+        // Bound the cache: expired entries go first,
+        // then the soonest-due, so a flood of refused
+        // deposits cannot grow it without limit.
+        if guard.len() >= 1024 && !guard.contains_key(&message_id) {
+            guard.retain(|_, &mut (_, retry_after, _)| retry_after > now);
+            while guard.len() >= 1024 {
+                let Some(victim) = guard
+                    .iter()
+                    .min_by_key(|(_, &(_, retry_after, _))| retry_after)
+                    .map(|(id, _)| *id)
+                else {
+                    break;
+                };
+                guard.remove(&victim);
+            }
+        }
+        let entry = guard.entry(message_id).or_insert((0, 0, gate_open));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now.saturating_add(refused_backoff_millis(entry.0));
+        entry.2 = gate_open;
+    }
+}
+
+fn clear_refused_deposit(message_id: Uuid) {
+    if let Ok(mut guard) = refused_deposits().lock() {
+        guard.remove(&message_id);
+    }
+}
+
 /// Fire one ack tombstone detached from the fetch path.
 /// A slot whose ack is already in flight is skipped —
 /// that ack tombstones the same deposit, and a second
@@ -1597,11 +1679,8 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
         // contact-flow exemptions from a pending peer,
         // and the size cap bounds the bandwidth a pending
         // peer can make us spend finding that out.
-        if !mailbox_fetch_allowed(
-            hit.manifest.kind,
-            hit.manifest.payload_len,
-            peer_may_use_mailbox(state, &hit.peer),
-        ) {
+        let gate_open = peer_may_use_mailbox(state, &hit.peer);
+        if !mailbox_fetch_allowed(hit.manifest.kind, hit.manifest.payload_len, gate_open) {
             continue;
         }
         // Media placeholder rows (header live, bytes
@@ -1621,11 +1700,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
             // deduped locally): ack only deposits we
             // were allowed to fetch, so a refused
             // deposit never confirms we are online.
-            if mailbox_fetch_allowed(
-                hit.manifest.kind,
-                hit.manifest.payload_len,
-                peer_may_use_mailbox(state, &hit.peer),
-            ) {
+            if mailbox_fetch_allowed(hit.manifest.kind, hit.manifest.payload_len, gate_open) {
                 spawn_ack(
                     dht.clone(),
                     hit.secret,
@@ -1637,6 +1712,15 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                     now,
                 );
             }
+            continue;
+        }
+        // Refused/Retry deposits back off instead of
+        // re-fetching + re-ingesting every burst poll
+        // (media: whole-file re-download) until expiry.
+        // No ack, no dedupe: the deposit stays live and
+        // lands on the first due poll — immediately if
+        // the mailbox gate has opened since the refusal.
+        if !refused_retry_due(hit.manifest.message_id, gate_open, now) {
             continue;
         }
         if hit.manifest.kind == MailboxPayloadKind::MediaBytes
@@ -1793,8 +1877,27 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                     // successful finalize.
                     let outcome = match downloaded {
                         Some(Ok(spool_path)) => {
-                            let outcome =
-                                ingest_media_spool(state, &hit.peer, &hit.manifest, &spool_path);
+                            // Finalize = full-file hash + copy +
+                            // store writes: synchronous heavy work
+                            // that must not occupy a Tokio worker
+                            // (2-4 total; node/DHT/signalling starve
+                            // behind it and the fetch timeout cannot
+                            // cancel sync code). spawn_blocking,
+                            // awaited here so slot order stays serial.
+                            let blocking_state = state.clone();
+                            let peer = hit.peer.clone();
+                            let manifest = hit.manifest.clone();
+                            let blocking_spool = spool_path.clone();
+                            let outcome = tokio::task::spawn_blocking(move || {
+                                ingest_media_spool(
+                                    &blocking_state,
+                                    &peer,
+                                    &manifest,
+                                    &blocking_spool,
+                                )
+                            })
+                            .await
+                            .unwrap_or(IngestOutcome::Retry);
                             let _ = std::fs::remove_file(&spool_path);
                             outcome
                         }
@@ -1808,6 +1911,7 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                         }
                     };
                     if outcome == IngestOutcome::Landed {
+                        clear_refused_deposit(hit.manifest.message_id);
                         landed += 1;
                         messages_changed = true;
                         inbox.record(hit.manifest.message_id, now);
@@ -1822,10 +1926,20 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                             hit.manifest.message_id,
                             now,
                         );
+                    } else {
+                        // Refused/Retry: no dedupe record, no
+                        // ack — the deposit stays live until
+                        // expiry instead of losing mail nobody
+                        // received, but the next attempt backs
+                        // off (see `refused_deposits`) instead
+                        // of re-downloading the whole file on
+                        // every burst poll.
+                        note_refused_deposit(
+                            hit.manifest.message_id,
+                            peer_may_use_mailbox(state, &hit.peer),
+                            now,
+                        );
                     }
-                    // Refused/Retry: no dedupe record, no
-                    // ack — retry next poll until expiry
-                    // instead of losing mail nobody received.
                 }
                 SlotAction::Payload(hit, payload_outcome) => {
                     if inbox.contains(hit.manifest.message_id) {
@@ -1843,8 +1957,24 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                     }
                     match payload_outcome {
                         Some(Ok(Some(payload))) => {
-                            let outcome = ingest(state, &hit.peer, hit.manifest.kind, &payload);
+                            // Ingest = ratchet decrypt + custom-frame
+                            // cascade + encrypted-store writes, all
+                            // synchronous: on a Tokio worker it starves
+                            // the node task and cannot be cancelled by
+                            // the fetch timeout. spawn_blocking, awaited
+                            // here so slot/ratchet order stays serial.
+                            // A panicked ingest task is Retry (no ack,
+                            // no dedupe), never a lost deposit.
+                            let blocking_state = state.clone();
+                            let peer = hit.peer.clone();
+                            let kind = hit.manifest.kind;
+                            let outcome = tokio::task::spawn_blocking(move || {
+                                ingest(&blocking_state, &peer, kind, &payload)
+                            })
+                            .await
+                            .unwrap_or(IngestOutcome::Retry);
                             if outcome == IngestOutcome::Landed {
+                                clear_refused_deposit(hit.manifest.message_id);
                                 landed += 1;
                                 messages_changed = true;
                                 // Dedupe + ack only after a
@@ -1866,21 +1996,42 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
                                     hit.manifest.message_id,
                                     now,
                                 );
+                            } else {
+                                note_refused_deposit(
+                                    hit.manifest.message_id,
+                                    peer_may_use_mailbox(state, &hit.peer),
+                                    now,
+                                );
                             }
                         }
                         Some(Ok(None)) => {
                             info!(
-                                "dht mailbox manifest {} from {} has missing chunks; retry next poll",
+                                "dht mailbox manifest {} from {} has missing chunks; backing off",
                                 hit.manifest.message_id, hit.peer
+                            );
+                            note_refused_deposit(
+                                hit.manifest.message_id,
+                                peer_may_use_mailbox(state, &hit.peer),
+                                now,
                             );
                         }
                         Some(Err(e)) => {
                             warn!("dht mailbox fetch from {} failed: {e}", hit.peer);
+                            note_refused_deposit(
+                                hit.manifest.message_id,
+                                peer_may_use_mailbox(state, &hit.peer),
+                                now,
+                            );
                         }
                         None => {
                             warn!(
-                                "dht mailbox fetch from {} did not complete; retry next poll",
+                                "dht mailbox fetch from {} did not complete; backing off",
                                 hit.peer
+                            );
+                            note_refused_deposit(
+                                hit.manifest.message_id,
+                                peer_may_use_mailbox(state, &hit.peer),
+                                now,
                             );
                         }
                     }
@@ -4232,6 +4383,29 @@ mod tests {
         // Clock step backwards: full floor, never a
         // negative/zero wait from trusting the skew.
         assert_eq!(wake_rerun_delay_millis(50_000, 49_000), 1_000);
+    }
+
+    #[test]
+    fn refused_deposit_backoff_and_gate_open() {
+        assert_eq!(refused_backoff_millis(1), 15_000);
+        assert_eq!(refused_backoff_millis(2), 30_000);
+        assert_eq!(refused_backoff_millis(6), 480_000);
+        assert_eq!(refused_backoff_millis(99), 480_000);
+        let id = Uuid::from_u128(0xBEEF);
+        clear_refused_deposit(id);
+        assert!(refused_retry_due(id, true, 1_000));
+        // Refused behind a closed gate: not due inside
+        // the backoff while the gate stays closed, due
+        // immediately once it opens (accept).
+        note_refused_deposit(id, false, 1_000);
+        assert!(!refused_retry_due(id, false, 2_000));
+        assert!(refused_retry_due(id, true, 2_000));
+        // Refused with the gate open: only time opens it.
+        note_refused_deposit(id, true, 1_000);
+        assert!(!refused_retry_due(id, true, 15_999));
+        assert!(refused_retry_due(id, true, 16_000));
+        clear_refused_deposit(id);
+        assert!(refused_retry_due(id, true, 2_000));
     }
 
     #[test]
