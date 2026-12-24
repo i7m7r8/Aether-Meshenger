@@ -923,6 +923,7 @@ public class MultiPickActivity extends Activity {
 
     /** Control-flow signal: this copy's generation died. */
     private static final class PickSupersededException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
     }
 
     private static void deleteCopies(List<File> copied, File currentDest, File dir) {

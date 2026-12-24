@@ -998,7 +998,7 @@ impl Store {
         let mut aad = table.name().as_bytes().to_vec();
         aad.push(b':');
         aad.extend_from_slice(key.as_bytes());
-        encrypt(store_key, &json, &aad)
+        Ok(encrypt(store_key, &json, &aad)?)
     }
 
     /// Write many values to one table in ONE write
