@@ -1033,10 +1033,15 @@ fn deposit_copy_slots(base_slot: u8) -> [u8; INBOX_SLOTS as usize] {
     slots
 }
 
-/// Pure: keep publishing slot copies until one stores
-/// healthy or every slot was tried.
+/// Pure: keep publishing slot copies only while nothing
+/// stored anywhere. A weakly stored copy already exists in
+/// its slot; spraying copies into every remaining slot
+/// overwrites other senders' deposits there (one record
+/// per slot), so in glare the last writer would own all
+/// slots and the crossed request would never surface.
+/// Degraded stores earn the 90 s retry instead.
 fn deposit_copy_should_continue(best_stored_at: u32, slots_tried: usize) -> bool {
-    !store_healthy(best_stored_at) && slots_tried < usize::from(INBOX_SLOTS)
+    best_stored_at == 0 && slots_tried < usize::from(INBOX_SLOTS)
 }
 
 /// Outcome of one multi-slot deposit publish: the best
@@ -6383,7 +6388,10 @@ mod tests {
         // Continue while degraded / stored nowhere, stop at
         // healthy or after all 8 slots.
         assert!(deposit_copy_should_continue(0, 0));
-        assert!(deposit_copy_should_continue(4, 7));
+        assert!(
+            !deposit_copy_should_continue(4, 1),
+            "degraded copy must not spray slots"
+        );
         assert!(!deposit_copy_should_continue(4, 8));
         assert!(!deposit_copy_should_continue(5, 1));
         assert!(!deposit_copy_should_continue(20, 1));

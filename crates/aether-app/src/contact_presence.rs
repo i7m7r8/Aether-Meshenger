@@ -1604,7 +1604,11 @@ fn parked_frame_action(
     if accepted_contact
         || matches!(
             book_state,
-            Some(ContactState::PendingOutgoing | ContactState::PendingIncoming)
+            Some(
+                ContactState::Accepted
+                    | ContactState::PendingOutgoing
+                    | ContactState::PendingIncoming,
+            )
         )
     {
         ZombieSessionAction::InitiateHandshake

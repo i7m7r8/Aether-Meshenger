@@ -163,10 +163,11 @@ pub struct FakeDhtStats {
 }
 
 /// `stored_at` a successful fake put reports. The exact
-/// number is not load-bearing (callers test `> 0` and log
+/// number models a healthy neighbourhood (callers test
+/// healthy thresholds and log
 /// the weakest chunk); a small neighbourhood-sized value
 /// keeps logs honest about being a simulation.
-const FAKE_STORED_AT: u32 = 4;
+const FAKE_STORED_AT: u32 = 8;
 
 #[derive(Default)]
 struct FakeInner {
