@@ -3884,12 +3884,15 @@ fn contact_notification_action_current_for(
 ) -> bool {
     let canonical = state.session.canonical_identity(peer_id);
     let snapshot: Vec<(String, aether_messaging::contact::ContactEntry)> =
-        state.contact_book.lock().map_or_else(Vec::new, |book| {
-            book.keys()
-                .into_iter()
-                .filter_map(|key| book.get(&key).map(|entry| (key, entry.clone())))
-                .collect()
-        });
+        state.contact_book.lock().map_or_else(
+            |_| Vec::new(),
+            |book| {
+                book.keys()
+                    .into_iter()
+                    .filter_map(|key| book.get(&key).map(|entry| (key, entry.clone())))
+                    .collect()
+            },
+        );
     contact_notification_action_current_resolved(
         snapshot.iter().map(|(key, entry)| (key.as_str(), entry)),
         peer_id,
