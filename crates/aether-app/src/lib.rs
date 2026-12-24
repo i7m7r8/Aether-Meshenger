@@ -1919,6 +1919,7 @@ fn default_upnp_enabled() -> bool {
 }
 
 /// slice8: parse a custom host:port list setting.
+#[must_use]
 pub fn parse_host_port_list(text: &str) -> Vec<String> {
     text.split(|c: char| c == ',' || c.is_whitespace())
         .map(str::trim)
@@ -4672,7 +4673,7 @@ static PENDING_BACKUP: std::sync::Mutex<Option<BackupPayload>> = std::sync::Mute
 /// by then. The passphrase is wiped when the slot is taken or
 /// cancelled.
 struct PendingStreamingBackup {
-    file: robius_file_picker::LocalFile,
+    file: PickedLocalFile,
     reg_lock: Option<registration_lock::RegistrationLockRecord>,
     expected: backup_stream_app::ExpectedBackup,
     passphrase: SecretString,
@@ -11687,7 +11688,7 @@ pub fn delete_contact_and_chat(state: &AppState, peer_id: &str) -> anyhow::Resul
     // stale own-device sync cannot resurrect the contact.
     trust_gate_app::note_contact_removed_peer(state, peer_id);
     // Forget the contact book too (all identity keys):
-    // a surviving Accepted/PendingOutgoing row replayed
+    // a surviving `Accepted`/`PendingOutgoing` row replayed
     // the old request pair on re-add and no Accept ever
     // surfaced again (re-request wedge).
     contact_presence::forget_contact_book_identity(state, peer_id);
@@ -27359,7 +27360,7 @@ fn typing_frame_repaints(
 }
 
 /// Member ids from ONE authoritative roster, never a union:
-/// a group/channel with a stored GroupRecord answers from
+/// a group/channel with a stored `GroupRecord` answers from
 /// that record alone (removed members named by stale
 /// conversation/session rows must not be resurrected).
 /// Legacy groups and direct chats use the conversation
@@ -33376,14 +33377,8 @@ fn refresh_emoji_sets(app: &AppWindow, state: &AppState) {
 /// Open the native file picker to choose a sticker-pack file to
 /// import. Returns `Ok(None)` when the user cancels; see
 /// `local_file_from_picked` for what the returned file is.
-fn pick_sticker_pack_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
-    run_picker_blocking(|tx| {
-        robius_file_picker::FileDialog::new()
-            .add_filter("Sticker pack", &["json"])
-            .pick_file(move |result| {
-                let _ = tx.send(local_file_from_picked(result));
-            })
-    })
+fn pick_sticker_pack_file() -> anyhow::Result<Option<PickedLocalFile>> {
+    pick_one_file(Some(("Sticker pack", &["json"])))
 }
 
 /// Install a sticker pack from its pack-file bytes: parse +
@@ -36501,22 +36496,85 @@ fn local_file_from_picked(
     }
 }
 
+/// One picked local file. Android temp copy deletes on
+/// drop; other platforms wrap robius handle (same).
+pub(crate) enum PickedLocalFile {
+    #[cfg(target_os = "android")]
+    Temp(PathBuf),
+    #[cfg(not(target_os = "android"))]
+    Local(robius_file_picker::LocalFile),
+}
+impl PickedLocalFile {
+    pub(crate) fn path(&self) -> &std::path::Path {
+        match self {
+            #[cfg(target_os = "android")]
+            Self::Temp(path) => path,
+            #[cfg(not(target_os = "android"))]
+            Self::Local(file) => file.path(),
+        }
+    }
+}
+#[cfg(target_os = "android")]
+impl Drop for PickedLocalFile {
+    fn drop(&mut self) {
+        let Self::Temp(path) = self;
+        let _ = std::fs::remove_file(&*path);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+}
+/// Single-file pick router: Android packaged
+/// `MultiPickActivity` only (robius fragment unpackaged,
+/// crashes); elsewhere robius with optional filter.
+/// Android ignores filter (no MIME extra); callers
+/// validate contents, as backup/proof already do.
+pub(crate) fn pick_one_file(
+    filter: Option<(&str, &[&str])>,
+) -> anyhow::Result<Option<PickedLocalFile>> {
+    #[cfg(target_os = "android")]
+    {
+        let _ = filter;
+        match crate::android::pick_multiple_files_blocking(false) {
+            Ok(Some(mut paths)) if !paths.is_empty() => {
+                let first = paths.remove(0);
+                for extra in paths {
+                    let _ = std::fs::remove_file(extra);
+                }
+                Ok(Some(PickedLocalFile::Temp(first)))
+            }
+            Ok(_) => Ok(None),
+            Err(e) => Err(anyhow::anyhow!("file picker failed: {e}")),
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let mut dialog = robius_file_picker::FileDialog::new();
+        if let Some((name, extensions)) = filter {
+            dialog = dialog.add_filter(name, extensions);
+        }
+        let local = run_picker_blocking(|tx| {
+            dialog.pick_file(move |result| {
+                let _ = tx.send(local_file_from_picked(result));
+            })
+        })?;
+        Ok(local.map(PickedLocalFile::Local))
+    }
+}
+
 /// Open the native file picker to choose one file to send, honouring
 /// the audio filter for voice messages. Desktop shows the native
 /// file dialog; Android shows the system document picker. Returns
 /// `Ok(None)` when the user cancels.
-fn pick_file_to_send(
-    force_kind: Option<&str>,
-) -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
-    let mut dialog = robius_file_picker::FileDialog::new();
+fn pick_file_to_send(force_kind: Option<&str>) -> anyhow::Result<Option<PickedLocalFile>> {
     if force_kind == Some("voice") {
-        dialog = dialog.add_filter("Audio", &["opus", "ogg", "wav", "mp3", "flac", "m4a"]);
+        pick_one_file(Some((
+            "Audio",
+            &["opus", "ogg", "wav", "mp3", "flac", "m4a"],
+        )))
+    } else {
+        pick_one_file(None)
     }
-    run_picker_blocking(|tx| {
-        dialog.pick_file(move |result| {
-            let _ = tx.send(local_file_from_picked(result));
-        })
-    })
 }
 
 /// Files chosen for an album pick, with their handles kept
@@ -36530,7 +36588,7 @@ pub(crate) enum PickedFiles {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
     Paths(Vec<PathBuf>),
     /// Single-file picker platforms (never Android: its
-    /// picker is the packaged MultiPickActivity, and the
+    /// picker is the packaged `MultiPickActivity`, and the
     /// robius fallback is unpackaged and crashes there):
     /// temp-copy handles that must outlive staging.
     #[cfg(not(any(
@@ -36539,7 +36597,7 @@ pub(crate) enum PickedFiles {
         target_os = "windows",
         target_os = "android"
     )))]
-    Local(Vec<robius_file_picker::LocalFile>),
+    Local(Vec<PickedLocalFile>),
     /// Android multi-select (`MultiPickActivity`): temp
     /// copies in the app cache dir, deleted on drop once
     /// staging has copied them.
@@ -36669,12 +36727,8 @@ pub(crate) fn pick_files_to_send(gallery: bool) -> anyhow::Result<PickedFiles> {
 /// handle is a path, the preview summary is bound into the
 /// confirm pass (`ExpectedBackup`) so a file changed between
 /// preview and confirm cannot be restored under the preview.
-fn pick_backup_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
-    run_picker_blocking(|tx| {
-        robius_file_picker::FileDialog::new().pick_file(move |result| {
-            let _ = tx.send(local_file_from_picked(result));
-        })
-    })
+fn pick_backup_file() -> anyhow::Result<Option<PickedLocalFile>> {
+    pick_one_file(None)
 }
 
 /// Open the native file picker to choose an equivocation
@@ -36683,12 +36737,8 @@ fn pick_backup_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
 /// the backup picker: a proof saved under any name must
 /// stay pickable, and the contents are verified strictly
 /// after reading. Returns `Ok(None)` when the user cancels.
-fn pick_equivocation_proof_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
-    run_picker_blocking(|tx| {
-        robius_file_picker::FileDialog::new().pick_file(move |result| {
-            let _ = tx.send(local_file_from_picked(result));
-        })
-    })
+fn pick_equivocation_proof_file() -> anyhow::Result<Option<PickedLocalFile>> {
+    pick_one_file(None)
 }
 
 /// Open the native file picker to choose a GPX trail file
@@ -36702,16 +36752,12 @@ fn pick_equivocation_proof_file() -> anyhow::Result<Option<robius_file_picker::L
 /// filter: the container magic/AEAD check after picking is
 /// the real validation, and a renamed export must stay
 /// pickable. Returns `Ok(None)` when the user cancels.
-pub(crate) fn pick_any_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
+pub(crate) fn pick_any_file() -> anyhow::Result<Option<PickedLocalFile>> {
     pick_backup_file()
 }
 
-pub(crate) fn pick_gpx_file() -> anyhow::Result<Option<robius_file_picker::LocalFile>> {
-    run_picker_blocking(|tx| {
-        robius_file_picker::FileDialog::new().pick_file(move |result| {
-            let _ = tx.send(local_file_from_picked(result));
-        })
-    })
+pub(crate) fn pick_gpx_file() -> anyhow::Result<Option<PickedLocalFile>> {
+    pick_one_file(None)
 }
 
 /// Verify equivocation proof text (pasted or read from a
