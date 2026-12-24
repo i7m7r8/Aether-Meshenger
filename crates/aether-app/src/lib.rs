@@ -31852,10 +31852,13 @@ fn wire_qr_scan(app: &AppWindow, state: &Arc<AppState>) {
         // it stands now: the startup encode goes stale when
         // the panel text changed under it (room QR, push
         // endpoint), and a stale code adds a dead route.
-        if let Some(png) = invite_qr_png(app.get_invite_text().as_str()) {
-            app.set_invite_qr_image(
+        match invite_qr_png(app.get_invite_text().as_str()) {
+            Some(png) => app.set_invite_qr_image(
                 slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
-            );
+            ),
+            // Oversize invite: never leave a stale QR of a
+            // different invite on screen.
+            None => app.set_invite_qr_image(slint::Image::default()),
         }
         app.set_contacts_error(SharedString::from(localise_ui("")));
         app.set_my_qr_visible(true);
@@ -36364,6 +36367,7 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
             .as_ref()
             .map_or_else(now_millis, |contact| contact.created_millis),
     })?;
+    trust_gate_app::note_contact_added(state, &peer_id);
     if let Some(new_number) = &safety_number {
         note_safety_number_change(
             state,
@@ -36422,13 +36426,11 @@ fn add_contact(state: &Arc<AppState>, invite: &str, name: &str) -> anyhow::Resul
     if let Some(room) = &room_invite {
         ephemeral_room_app::send_redeem(state, &peer_id, conversation_id, room);
     }
-    if existing.is_some() {
-        // Explicit re-add: rotate a pending request id so
-        // a silent decline on their side cannot wedge it.
-        contact_presence::request_contact_explicit_readd(state, &peer_id, conversation_id);
-    } else {
-        contact_presence::request_contact(state, &peer_id, conversation_id);
-    }
+    // Explicit add/re-add always: rotation only fires for
+    // a surviving PendingOutgoing entry (deleted row +
+    // surviving book wedged re-adds), fresh adds record
+    // normally.
+    contact_presence::request_contact_explicit_readd(state, &peer_id, conversation_id);
     // The address is recorded above, so the handshake (and the
     // identity exchange that precedes it) can start now. A
     // failure here is not an add failure: the contact and the
@@ -44522,11 +44524,12 @@ fn wire_identity_actions(app: &AppWindow, state: &Arc<AppState>) {
                             )
                         }),
                 ));
-                if let Some(png) = invite_qr_png(&safety_qr_payload(&number)) {
-                    app.set_safety_verify_qr_image(
+                match invite_qr_png(&safety_qr_payload(&number)) {
+                    Some(png) => app.set_safety_verify_qr_image(
                         slint::Image::load_from_data(&png, Some("png"))
                             .unwrap_or_default(),
-                    );
+                    ),
+                    None => app.set_safety_verify_qr_image(slint::Image::default()),
                 }
                 app.set_safety_verify_visible(true);
             }
@@ -45543,10 +45546,13 @@ fn init_app(app: &AppWindow, startup: Startup) {
         std::thread::spawn(move || {
             let png = invite_qr_png(&invite_text);
             let _ = slint::invoke_from_event_loop(move || {
-                if let (Some(app), Some(png)) = (weak.upgrade(), png) {
-                    app.set_invite_qr_image(
-                        slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
-                    );
+                if let Some(app) = weak.upgrade() {
+                    match png {
+                        Some(png) => app.set_invite_qr_image(
+                            slint::Image::load_from_data(&png, Some("png")).unwrap_or_default(),
+                        ),
+                        None => app.set_invite_qr_image(slint::Image::default()),
+                    }
                 }
             });
         });
