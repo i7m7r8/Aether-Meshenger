@@ -11255,32 +11255,29 @@ pub(crate) fn peer_may_call(state: &AppState, peer_id: &str) -> bool {
     {
         return false;
     }
-    let canonical0 = state.session.canonical_identity(peer_id);
-    let refused_either = state.contact_book.lock().is_ok_and(|book| {
-        [peer_id, canonical0.as_str()].iter().any(|id| {
-            matches!(
-                book.state(id),
-                Some(
-                    aether_messaging::contact::ContactState::Declined
-                        | aether_messaging::contact::ContactState::Blocked
-                )
-            )
-        })
-    });
-    if refused_either || is_blocked(state, peer_id) {
+    // Timestamp-aware effective state across canonical,
+    // raw, and sibling-device alias keys (mirrors
+    // direct_send_gate): a sibling Blocked vetoes, a
+    // stale split-key Declined no longer suppresses a
+    // newer accept, and a newer decline/pending still
+    // shadows an older alias accept. A poisoned book
+    // lock yields None here and fails closed in
+    // `direct` below.
+    let effective = contact_presence::effective_book_state(state, peer_id);
+    if matches!(
+        effective,
+        Some(
+            aether_messaging::contact::ContactState::Declined
+                | aether_messaging::contact::ContactState::Blocked
+        )
+    ) || is_blocked(state, peer_id)
+    {
         return false;
     }
-    // Canonical-first (mirrors direct_send_gate): a canonical
-    // book entry decides; the device alias is consulted only
-    // when canonical is absent. Alias Accepted/legacy must
-    // not shadow canonical Pending.
-    match state.contact_book.lock() {
-        Ok(book) => match book.state(&canonical0).or_else(|| book.state(peer_id)) {
-            Some(aether_messaging::contact::ContactState::Accepted) => return true,
-            Some(_) => return false,
-            None => {}
-        },
-        Err(_) => return false,
+    match effective {
+        Some(aether_messaging::contact::ContactState::Accepted) => return true,
+        Some(_) => return false,
+        None => {}
     }
     if direct(state, peer_id) {
         return true;
@@ -11343,42 +11340,35 @@ pub(crate) fn direct_send_gate(state: &AppState, peer_id: &str) -> DirectSendGat
     if is_blocked(state, peer_id) {
         return DirectSendGate::Refuse("contact declined or blocked");
     }
-    let (refused, incoming, crossed) =
-        state
-            .contact_book
-            .lock()
-            .map_or((true, false, false), |book| {
-                let entries = [book.get(peer_id), book.get(&canonical)];
-                (
-                    entries.iter().flatten().any(|entry| {
-                        matches!(
-                            entry.state,
-                            aether_messaging::contact::ContactState::Declined
-                                | aether_messaging::contact::ContactState::Blocked
-                        )
-                    }),
-                    entries.iter().flatten().any(|entry| {
-                        entry.state == aether_messaging::contact::ContactState::PendingIncoming
-                    }),
-                    entries.iter().flatten().any(|entry| {
-                        entry.state == aether_messaging::contact::ContactState::PendingOutgoing
-                            && entry.crossed_incoming
-                    }),
-                )
-            });
-    // Dual-key precedence: a Declined/Blocked entry under
-    // either key wins over an Accepted entry under the
-    // other, so an alias can never resurrect a refused peer.
-    if refused {
+    let (incoming, crossed) = state.contact_book.lock().map_or((false, false), |book| {
+        let entries = [book.get(peer_id), book.get(&canonical)];
+        (
+            entries.iter().flatten().any(|entry| {
+                entry.state == aether_messaging::contact::ContactState::PendingIncoming
+            }),
+            entries.iter().flatten().any(|entry| {
+                entry.state == aether_messaging::contact::ContactState::PendingOutgoing
+                    && entry.crossed_incoming
+            }),
+        )
+    });
+    // Timestamp-aware effective state across canonical,
+    // raw, and sibling-device alias keys: a sibling
+    // Blocked vetoes and a newer Declined wins, so an
+    // alias can never resurrect a refused peer; a stale
+    // split-key Declined no longer suppresses a newer
+    // accept. A poisoned book lock yields None and the
+    // accepted/pending checks below fail closed.
+    let resolved = contact_presence::effective_book_state(state, peer_id);
+    if matches!(
+        resolved,
+        Some(
+            aether_messaging::contact::ContactState::Declined
+                | aether_messaging::contact::ContactState::Blocked
+        )
+    ) {
         return DirectSendGate::Refuse("contact declined or blocked");
     }
-    // Canonical-first: a canonical pending entry shadows an
-    // alias Accepted/legacy row; alias only when canonical absent.
-    let resolved = state
-        .contact_book
-        .lock()
-        .ok()
-        .and_then(|book| book.state(&canonical).or_else(|| book.state(peer_id)));
     match resolved {
         Some(aether_messaging::contact::ContactState::PendingIncoming) => {
             return DirectSendGate::Refuse("accept the contact request first");

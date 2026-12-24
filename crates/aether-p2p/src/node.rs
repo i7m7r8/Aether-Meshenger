@@ -3033,6 +3033,44 @@ impl Node {
             .await
     }
 
+    /// Acquire the per-peer dial slot. On a missed punch
+    /// window the error carries the caller's result: the
+    /// pooled live connection if one appeared, otherwise
+    /// the window-missed transport error (no backoff: a
+    /// late dial is skipped, the next boundary round
+    /// fires).
+    async fn acquire_dial_slot<'a>(
+        &self,
+        peer: EndpointId,
+        lock: &'a Arc<tokio::sync::Mutex<DialSlot>>,
+        lock_deadline_millis: Option<u64>,
+    ) -> Result<tokio::sync::MutexGuard<'a, DialSlot>, Result<Connection>> {
+        // Punch lock-wait deadline: acquiring after window
+        // end would dial late; skip round, no backoff.
+        let locked = match lock_deadline_millis {
+            Some(deadline) => match punch_lock_wait_millis(now_millis(), deadline) {
+                Some(wait) => tokio::time::timeout(Duration::from_millis(wait), lock.lock())
+                    .await
+                    .map_err(|_| deadline),
+                None => Err(deadline),
+            },
+            None => Ok(lock.lock().await),
+        };
+        match locked {
+            Ok(slot) => Ok(slot),
+            Err(deadline) => {
+                let result = match self.pooled_live(&peer) {
+                    Some(conn) => Ok(conn),
+                    None => Err(P2pError::Transport(format!(
+                        "punch window missed for {peer}: dial lock held past window end {deadline}; next boundary round will fire"
+                    ))),
+                };
+                self.prune_dial_lock(peer, lock);
+                Err(result)
+            }
+        }
+    }
+
     async fn pooled_connection_inner(
         &self,
         addr: EndpointAddr,
@@ -3059,29 +3097,12 @@ impl Node {
         // warming never forces.
         let force =
             intent.force() || (intent == DialIntent::Background && self.user_intent_fresh(&peer));
-        // Punch lock-wait deadline: acquiring after window
-        // end would dial late; skip round, no backoff.
-        let locked = match lock_deadline_millis {
-            Some(deadline) => match punch_lock_wait_millis(now_millis(), deadline) {
-                Some(wait) => tokio::time::timeout(Duration::from_millis(wait), lock.lock())
-                    .await
-                    .map_err(|_| deadline),
-                None => Err(deadline),
-            },
-            None => Ok(lock.lock().await),
-        };
-        let mut slot = match locked {
+        let mut slot = match self
+            .acquire_dial_slot(peer, &lock, lock_deadline_millis)
+            .await
+        {
             Ok(slot) => slot,
-            Err(deadline) => {
-                let result = match self.pooled_live(&peer) {
-                    Some(conn) => Ok(conn),
-                    None => Err(P2pError::Transport(format!(
-                        "punch window missed for {peer}: dial lock held past window end {deadline}; next boundary round will fire"
-                    ))),
-                };
-                self.prune_dial_lock(peer, &lock);
-                return result;
-            }
+            Err(result) => return result,
         };
         let result = {
             // The dial we queued behind may have pooled a live

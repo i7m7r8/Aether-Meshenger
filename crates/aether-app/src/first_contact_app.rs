@@ -2592,7 +2592,7 @@ async fn deposit_retry_round(state: &Arc<AppState>, fc: &FirstContactState) -> b
     for peer_id in state.session.expire_stale_pending_handshakes() {
         warn!("first-contact pending handshake for {peer_id} expired; re-driving fresh");
         state.clear_handshake_inflight(&peer_id);
-        clear_deposit(state, fc, &peer_id, true);
+        clear_deposit(state, fc, &peer_id, true, true);
     }
     if tokio::time::timeout(
         Duration::from_secs(120),
@@ -2667,7 +2667,7 @@ async fn round_with(
                     // glare winner is not in the ordinary
                     // create loop, so clearing it lost the
                     // deposit.
-                    clear_deposit(state, fc, &peer_id, true);
+                    clear_deposit(state, fc, &peer_id, true, true);
                 }
                 tokio::time::timeout(
                     Duration::from_secs(120),
@@ -3696,8 +3696,12 @@ async fn drive_pending_deposits(
             // retirement happens, because clearing
             // `published_deposits` above made the
             // already-published check in `create_deposit`
-            // unreachable on this normal path.
+            // unreachable on this normal path. Forget the
+            // cached bundle here too: the mark is in-memory
+            // only, and a restart before recreation must not
+            // lazy-seed the rotated-out bundle back in.
             mark_recreation_refetch(fc, target);
+            forget_held_and_cached_bundle(state, fc, target);
             if let Ok(mut attempts) = fc.create_attempts.lock() {
                 attempts.remove(target);
                 attempts.remove(peer_id);
@@ -7504,7 +7508,7 @@ fn ingest_respond(
     match handle_handshake_bytes(state, peer_id, &deposit.handshake_frame) {
         InitiateOutcome::Reply(_) | InitiateOutcome::RespondCompleted => {
             state.clear_handshake_inflight(peer_id);
-            clear_deposit(state, fc, peer_id, false);
+            clear_deposit(state, fc, peer_id, false, false);
             // The peer demonstrably holds the matching
             // responder ratchet: suppress Initiate-deposit
             // recreation for the keeper window so resend
@@ -7580,18 +7584,40 @@ fn ingest_respond(
             // Keep a glare back-deposit marker: recreation
             // re-drives a fresh winning Initiate instead of
             // losing it with the stale Respond.
-            clear_deposit(state, fc, peer_id, true);
+            clear_deposit(state, fc, peer_id, true, true);
             record_processed(state, fc, deposit_id_hex);
         }
     }
+}
+
+/// Drop the held + persistent cached invite bundle for
+/// `device_id` at deposit retirement, so recreation —
+/// including after a restart that loses the in-memory
+/// recreation-refetch mark — cannot lazy-seed and
+/// re-seal to a possibly rotated-out signed prekey.
+fn forget_held_and_cached_bundle(state: &AppState, fc: &FirstContactState, device_id: &str) {
+    if let Ok(mut bundles) = fc.verified_invite_bundles.lock() {
+        bundles.remove(device_id);
+    }
+    crate::invite_qr::forget_cached_invite_prekey_bundles_for_endpoint(state, device_id);
 }
 
 /// Drop active + persisted deposit state for one target
 /// device (slice1 fan-out: other devices' copies remain).
 /// `keep_glare` retains a glare back-deposit as a
 /// recreation marker (active claim still dropped, so
-/// recreation is due at once).
-fn clear_deposit(state: &AppState, fc: &FirstContactState, device_id: &str, keep_glare: bool) {
+/// recreation is due at once). `retired` marks the
+/// target for fresh-identity fetch on recreation and
+/// forgets its cached bundle at retirement (stale
+/// pending expiry, stale Respond); a completed Respond
+/// is not a retirement and keeps the bundle.
+fn clear_deposit(
+    state: &AppState,
+    fc: &FirstContactState,
+    device_id: &str,
+    keep_glare: bool,
+    retired: bool,
+) {
     if let Ok(mut active) = fc.active_deposits.lock() {
         active.remove(device_id);
     }
@@ -7605,6 +7631,10 @@ fn clear_deposit(state: &AppState, fc: &FirstContactState, device_id: &str, keep
     });
     if let Ok(mut attempts) = fc.create_attempts.lock() {
         attempts.remove(device_id);
+    }
+    if retired {
+        mark_recreation_refetch(fc, device_id);
+        forget_held_and_cached_bundle(state, fc, device_id);
     }
 }
 

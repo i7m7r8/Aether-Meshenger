@@ -437,6 +437,20 @@ pub fn forget_cached_invite_prekey_bundle(state: &AppState, fingerprint: &str, e
     }
 }
 
+/// Forget every cached bundle for `endpoint_id`, whatever
+/// fingerprint it was cached under (deposit retirement:
+/// the retiring path may not know the fingerprint, and a
+/// restart before recreation must not lazy-seed a
+/// possibly rotated-out signed prekey back in).
+pub fn forget_cached_invite_prekey_bundles_for_endpoint(state: &AppState, endpoint_id: &str) {
+    let mut entries = load_invite_bundle_cache(state);
+    let before = entries.len();
+    entries.retain(|entry| entry.endpoint_id != endpoint_id);
+    if entries.len() != before {
+        save_invite_bundle_cache(state, &entries);
+    }
+}
+
 /// Import path for `add_contact`: extract the `pk1` bundle
 /// from a pasted/scanned invite and cache it when verified.
 /// `Absent`/`Rejected` change nothing — the caller proceeds

@@ -1622,18 +1622,12 @@ fn accept_resend_burn_send_round(
 }
 
 /// Whether the book still holds this peer Accepted, under
-/// either the schedule key or its canonical identity
-/// (entries can be device-keyed).
+/// the schedule key, its canonical identity, or any
+/// sibling-device alias key (see [`effective_book_state`]:
+/// a sibling `Blocked` vetoes, a stale split-key
+/// `Declined` does not suppress a newer accept).
 fn book_is_accepted(state: &AppState, peer_id: &str) -> bool {
-    let canonical = state.session.canonical_identity(peer_id);
-    state.contact_book.lock().is_ok_and(|book| {
-        heal_book_state(
-            book.get(&canonical)
-                .map(|entry| (entry.state, entry.updated_millis)),
-            book.get(peer_id)
-                .map(|entry| (entry.state, entry.updated_millis)),
-        ) == Some(ContactState::Accepted)
-    })
+    effective_book_state(state, peer_id) == Some(ContactState::Accepted)
 }
 
 /// In-memory copy of the persisted accept-resend
@@ -1903,15 +1897,73 @@ fn heal_book_state(
     }
 }
 
+/// [`heal_book_state`] across every book key of one
+/// identity: entries are `(is_canonical_key, state,
+/// updated_millis)`, alias entries in deterministic (key)
+/// order. A `Blocked` under any sibling-device alias key
+/// vetoes the identity exactly like a canonical block —
+/// checking only `[canonical, raw]` left a sibling block
+/// invisible to heal/send/call gates. Otherwise the
+/// newest transition wins; equal stamps keep canonical
+/// first, then refused. Pure for tests.
+fn heal_book_entries(entries: &[(bool, ContactState, u64)]) -> Option<ContactState> {
+    let mut result = entries
+        .iter()
+        .find(|entry| entry.0)
+        .map(|entry| (entry.1, entry.2));
+    for entry in entries.iter().filter(|entry| !entry.0) {
+        result = match heal_book_state(result, Some((entry.1, entry.2))) {
+            Some(state) => Some((state, result.map_or(entry.2, |(_, at)| at.max(entry.2)))),
+            None => None,
+        };
+    }
+    result.map(|(state, _)| state)
+}
+
+/// Effective book state for `peer_id`'s identity across
+/// the canonical key, the raw key, and every
+/// sibling-device alias key learned since ingest
+/// (timestamp-aware, sibling `Blocked` vetoes; see
+/// [`heal_book_entries`]). The alias scan runs after the
+/// book lock drops: `canonical_identity` takes the
+/// session lock, never the book lock. A poisoned book
+/// lock yields `None` (callers fail closed on their own
+/// lock checks / legacy rows).
+pub(crate) fn effective_book_state(state: &AppState, peer_id: &str) -> Option<ContactState> {
+    let canonical = state.session.canonical_identity(peer_id);
+    effective_book_state_for(state, peer_id, &canonical)
+}
+
+fn effective_book_state_for(
+    state: &AppState,
+    peer_id: &str,
+    canonical: &str,
+) -> Option<ContactState> {
+    let mut snapshot: Vec<(String, ContactState, u64)> = state.contact_book.lock().map_or_else(
+        |_| Vec::new(),
+        |book| {
+            book.keys()
+                .into_iter()
+                .filter_map(|key| {
+                    book.get(&key)
+                        .map(|entry| (key, entry.state, entry.updated_millis))
+                })
+                .collect()
+        },
+    );
+    snapshot.sort_by_key(|entry| entry.0.clone());
+    let entries: Vec<(bool, ContactState, u64)> = snapshot
+        .into_iter()
+        .filter(|(key, ..)| {
+            key == canonical || key == peer_id || state.session.canonical_identity(key) == canonical
+        })
+        .map(|(key, entry_state, updated_millis)| (key == canonical, entry_state, updated_millis))
+        .collect();
+    heal_book_entries(&entries)
+}
+
 fn book_state_either_key(state: &AppState, peer_id: &str, canonical: &str) -> Option<ContactState> {
-    state.contact_book.lock().ok().and_then(|book| {
-        heal_book_state(
-            book.get(canonical)
-                .map(|entry| (entry.state, entry.updated_millis)),
-            book.get(peer_id)
-                .map(|entry| (entry.state, entry.updated_millis)),
-        )
-    })
+    effective_book_state_for(state, peer_id, canonical)
 }
 
 /// Spawn session establishment on a worker thread (it
@@ -6231,6 +6283,48 @@ mod tests {
             parked_frame_action(refused, false),
             ZombieSessionAction::None
         );
+    }
+
+    #[test]
+    fn heal_book_entries_sibling_blocked_vetoes_and_timestamps_decide() {
+        use ContactState::*;
+        // A Blocked under a sibling-device alias key vetoes
+        // a newer canonical accept (safety).
+        assert_eq!(
+            heal_book_entries(&[(true, Accepted, 9), (false, Blocked, 1)]),
+            Some(Blocked)
+        );
+        assert_eq!(
+            heal_book_entries(&[(false, Blocked, 1), (true, Accepted, 9)]),
+            Some(Blocked)
+        );
+        // A stale sibling Declined does not suppress a
+        // newer canonical accept; a newer sibling Declined
+        // still suppresses an older accept.
+        assert_eq!(
+            heal_book_entries(&[(true, Accepted, 2), (false, Declined, 1)]),
+            Some(Accepted)
+        );
+        assert_eq!(
+            heal_book_entries(&[(true, Accepted, 1), (false, Declined, 2)]),
+            Some(Declined)
+        );
+        // No canonical row: newest alias transition wins,
+        // equal stamps keep the first alias, refused wins
+        // an equal-stamp tie.
+        assert_eq!(
+            heal_book_entries(&[(false, PendingOutgoing, 1), (false, Accepted, 2)]),
+            Some(Accepted)
+        );
+        assert_eq!(
+            heal_book_entries(&[(false, PendingIncoming, 1), (false, PendingOutgoing, 1)]),
+            Some(PendingIncoming)
+        );
+        assert_eq!(
+            heal_book_entries(&[(false, Accepted, 1), (false, Declined, 1)]),
+            Some(Declined)
+        );
+        assert_eq!(heal_book_entries(&[]), None);
     }
 
     #[test]
