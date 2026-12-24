@@ -1692,7 +1692,7 @@ fn metadata_snapshot(state: &AppState) -> Vec<aether_messaging::linked_devices::
 /// plus metadata-class sync (debounced, never dials).
 pub fn note_metadata_changed(state: &AppState, key: &str, value: &str) {
     let mut book = load_metadata(state);
-    if book.set_local(key, value, now_millis(), &state.local_peer_id) {
+    if book.set_local_superseding(key, value, now_millis(), &state.local_peer_id) {
         save_metadata(state, &book);
         sync_frame_to_own_devices(
             state,

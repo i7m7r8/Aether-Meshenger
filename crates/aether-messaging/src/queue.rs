@@ -193,7 +193,15 @@ impl OnlineRetryQueue {
     pub fn enqueue(&mut self, mut message: Message) {
         let now = now_millis();
         self.prune_expired(now);
+        if self
+            .messages
+            .iter()
+            .any(|m| m.id == message.id && m.sender_id != message.sender_id)
+        {
+            return;
+        }
         if now.saturating_sub(message.sent_millis) > ONLINE_RETRY_WINDOW_MILLIS {
+            self.remove(message.id);
             return;
         }
         message.sent_millis = message.sent_millis.min(now);

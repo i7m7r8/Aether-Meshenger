@@ -706,7 +706,9 @@ pub fn send_redeem(
         conversation_id,
         room_id: invite.room_id,
         token: invite.token.clone(),
-        expires_millis: invite.expires_millis,
+        expires_millis: invite
+            .expires_millis
+            .saturating_add(aether_messaging::ephemeral_room::ROOM_REDEEM_GRACE_MILLIS),
     };
     // Persist before any send attempt: this is the only
     // scanner-side record that survives a process kill.
@@ -1100,7 +1102,12 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
     let records: Vec<_> = with_book_read(state, |book| {
         book.rooms_newest_first()
             .into_iter()
-            .filter(|record| now < record.expires_millis || record.consent_live(now))
+            .filter(|record| {
+                now < record
+                    .expires_millis
+                    .saturating_add(aether_messaging::ephemeral_room::ROOM_REDEEM_GRACE_MILLIS)
+                    || record.consent_live(now)
+            })
             .cloned()
             .collect::<Vec<_>>()
     })

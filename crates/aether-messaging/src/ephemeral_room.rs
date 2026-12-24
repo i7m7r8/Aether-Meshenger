@@ -555,7 +555,12 @@ impl EphemeralRoomBook {
     pub fn revoke_all_live(&mut self, now_millis: u64) -> usize {
         let mut revoked = 0;
         for record in self.rooms.values_mut() {
-            if record.state == EphemeralRoomState::Active && now_millis < record.expires_millis {
+            if record.state == EphemeralRoomState::Active
+                && now_millis
+                    < record
+                        .expires_millis
+                        .saturating_add(ROOM_REDEEM_GRACE_MILLIS)
+            {
                 record.state = EphemeralRoomState::Revoked;
                 revoked += 1;
             }
@@ -570,7 +575,11 @@ impl EphemeralRoomBook {
             .rooms
             .values()
             .filter(|record| {
-                record.state == EphemeralRoomState::Active && now_millis < record.expires_millis
+                record.state == EphemeralRoomState::Active
+                    && now_millis
+                        < record
+                            .expires_millis
+                            .saturating_add(ROOM_REDEEM_GRACE_MILLIS)
             })
             .collect();
         live.sort_by_key(|record| std::cmp::Reverse(record.created_millis));
@@ -750,7 +759,7 @@ mod tests {
                 invite.room_id,
                 &invite.token,
                 "guest",
-                invite.expires_millis
+                invite.expires_millis + ROOM_REDEEM_GRACE_MILLIS
             ),
             EphemeralRoomOutcome::Rejected {
                 reason: "room expired"

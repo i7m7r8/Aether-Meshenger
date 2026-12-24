@@ -1055,6 +1055,25 @@ pub struct MetadataBook {
 impl MetadataBook {
     /// Set locally (allowlisted keys only). True when the
     /// register advanced and should be synced.
+    /// Local user action incl. clearing: stamp supersedes held
+    /// register so same-ms / behind-clock / future-dated sibling
+    /// register cannot resurrect old value. No-op if already held.
+    pub fn set_local_superseding(
+        &mut self,
+        key: &str,
+        value: &str,
+        now_millis: u64,
+        origin_device: &str,
+    ) -> bool {
+        if self.get(key) == Some(value) {
+            return false;
+        }
+        let stamp = self.registers.get(key).map_or(now_millis, |old| {
+            now_millis.max(old.updated_millis.saturating_add(1))
+        });
+        self.set_local(key, value, stamp, origin_device)
+    }
+
     pub fn set_local(
         &mut self,
         key: &str,

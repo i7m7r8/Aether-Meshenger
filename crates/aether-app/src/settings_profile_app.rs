@@ -618,17 +618,8 @@ fn send_profile_to_inner(state: &AppState, peer: &str, force: bool) -> bool {
     }
     // Canonical-first: canonical pending shadows alias
     // Accepted; Declined/Blocked under either key wins.
-    let canonical = state.session.canonical_identity(peer);
-    let is_accepted = state.contact_book.lock().is_ok_and(|book| {
-        !matches!(
-            book.state(peer),
-            Some(
-                aether_messaging::contact::ContactState::Declined
-                    | aether_messaging::contact::ContactState::Blocked
-            )
-        ) && book.state(&canonical).or_else(|| book.state(peer))
-            == Some(aether_messaging::contact::ContactState::Accepted)
-    });
+    let is_accepted = crate::contact_presence::effective_book_state(state, peer)
+        == Some(aether_messaging::contact::ContactState::Accepted);
     if !is_accepted {
         return false;
     }
@@ -716,17 +707,8 @@ pub(crate) fn handle_frame(
     let record = frame.record;
     // Canonical-first: canonical pending shadows alias
     // Accepted; Declined/Blocked under either key wins.
-    let canonical = state.session.canonical_identity(peer);
-    let is_accepted = state.contact_book.lock().is_ok_and(|book| {
-        !matches!(
-            book.state(peer),
-            Some(
-                aether_messaging::contact::ContactState::Declined
-                    | aether_messaging::contact::ContactState::Blocked
-            )
-        ) && book.state(&canonical).or_else(|| book.state(peer))
-            == Some(aether_messaging::contact::ContactState::Accepted)
-    });
+    let is_accepted = crate::contact_presence::effective_book_state(state, peer)
+        == Some(aether_messaging::contact::ContactState::Accepted);
     if !is_accepted || !record.shape_valid() {
         warn!("profile frame from {peer} refused (not accepted or bad shape)");
         return true;
