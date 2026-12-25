@@ -4982,16 +4982,23 @@ mod tests {
         assert_eq!(node.mode(), &NodeMode::WithDht);
         if let Some(dht) = node.dht_discovery() {
             // A rotating health-ordered window of the nine public
-            // routers: exactly window-sized, unique, and every
-            // entry a named default router (never a surprise host).
+            // routers, pre-resolved to literal IPv4 addresses when
+            // the client was built: unique, non-empty, at most the
+            // whole default list, and every entry a literal
+            // address (never a surprise hostname). The count
+            // depends on how many router names resolve in this
+            // environment, so it is bounded rather than fixed.
             let window = dht.bootstrap_nodes();
-            assert_eq!(window.len(), crate::dht::DHT_BOOTSTRAP_WINDOW);
+            assert!(
+                !window.is_empty() && window.len() <= crate::dht::DHT_BOOTSTRAP_NODES.len(),
+                "window {window:?}"
+            );
             let unique: std::collections::HashSet<&String> = window.iter().collect();
             assert_eq!(unique.len(), window.len(), "window {window:?}");
             for node in window {
                 assert!(
-                    crate::dht::DHT_BOOTSTRAP_NODES.contains(&node.as_str()),
-                    "bootstrap node {node} is not a default router"
+                    node.parse::<std::net::SocketAddrV4>().is_ok(),
+                    "bootstrap node {node} is not a resolved IPv4 router address"
                 );
             }
         }
@@ -5153,7 +5160,10 @@ mod tests {
             1_000,
         );
         let counts = plan.session.session().remote_counts();
-        assert_eq!(counts.mapped, 1);
+        // Two mapped entries: the healthy mapped address and the
+        // private remote demoted inside the mapped count.
+        assert_eq!(counts.mapped, 2);
+        assert_eq!(counts.mapped_demoted, 1);
         assert_eq!(counts.relay, 1);
         assert_eq!(counts.host, 0);
         let pairs = plan.session.session().pairs();

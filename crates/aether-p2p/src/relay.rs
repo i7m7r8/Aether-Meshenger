@@ -5119,7 +5119,8 @@ mod tests {
         assert_eq!(split_user_data(&"x".repeat(300)), (None, None));
         assert!(combine_user_data(Some(&"x".repeat(10_000)), None).is_none());
         // Control frames over the largest valid body are
-        // malformed by length alone.
+        // malformed by length alone. The largest is a call-media
+        // bind, which carries the trailing feature byte.
         let mut wire = RelayFrame::Control(RelayControl::Bind {
             session_id: RelaySessionId([4; 16]),
             target: relay,
@@ -5127,7 +5128,7 @@ mod tests {
             requested_session_bytes: 0,
             features: RelayFeatures {
                 messaging: true,
-                calls: false,
+                calls: true,
             },
         })
         .to_bytes();
