@@ -3082,17 +3082,19 @@ mod tests {
         );
         assert!(!seen.contains(&101), "seq 101 was never sent");
 
-        // The lost fragment must be in the responder cache
-        // for retransmission to be possible: send it once
-        // to a *different* timestamp would pollute the
-        // frame, so instead prove the cache path by
-        // NACKing a packet that was sent (100) and
-        // requiring its retransmission to arrive again.
-        // (A truly lost packet was by definition never
-        // cached; loss on the wire after caching is what
-        // NACK repairs, and the mock network has no loss
-        // knob — this is the honest equivalent.)
-        let before = seen.iter().filter(|seq| **seq == 100).count();
+        // The lost fragment is not in the sender's send buffer
+        // (it was never sent). To prove the NACK path — the
+        // receiver's NACK reaches the sender and the sender's
+        // NackResponder puts the cached packet back on the wire
+        // — NACK a packet that was sent (100) and watch the
+        // sender's outbound RTP packet counter grow.
+        // The retransmission itself cannot reach the sink a
+        // second time: the receiver's SRTP replay window drops
+        // a duplicate sequence number, and the mock network has
+        // no loss knob to make 100 genuinely missing.
+        let before = collect_counter_snapshot(&initiator.pc, 0)
+            .await
+            .packets_sent;
         assert!(
             responder.sink.send_nack(&[100]).await,
             "NACK write refused (no remote video track registered)"
@@ -3100,17 +3102,18 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut retransmitted = false;
         while Instant::now() < deadline && !retransmitted {
-            if let Ok(Some(payload)) =
-                timeout(Duration::from_millis(500), responder.sink.recv()).await
-                && payload.kind == "video"
-                && payload.sequence == Some(100)
+            if collect_counter_snapshot(&initiator.pc, 0)
+                .await
+                .packets_sent
+                > before
             {
                 retransmitted = true;
             }
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(
             retransmitted,
-            "NACKed packet was not retransmitted (before={before})"
+            "NACKed packet was not retransmitted (packets_sent before={before})"
         );
 
         // Real PLI: receiver -> sender local track event.

@@ -5082,10 +5082,18 @@ mod tests {
         }
         let stats = pipeline.stats();
         assert_eq!(stats.remote_audio_frames, 1, "stats: {stats:?}");
-        assert_eq!(stats.remote_audio_played, 1, "stats: {stats:?}");
+        // The decoded frame reached the speaker. The clockpace
+        // keeps running after it, so the jitter buffer may already
+        // have played one concealment (PLC) frame too — that is
+        // real speaker output, so played counts it as well.
+        assert!(stats.remote_audio_played >= 1, "stats: {stats:?}");
         assert_eq!(stats.remote_audio_decode_errors, 0, "stats: {stats:?}");
         let recorded = recorded.lock().expect("test speaker lock");
-        assert_eq!(recorded.len(), 960 * 2);
+        assert!(
+            recorded.len() >= 960 * 2,
+            "recorded {} samples",
+            recorded.len()
+        );
         assert!(recorded.iter().all(|&s| s.abs() < 1000));
         pipeline.stop();
         handle.abort();
