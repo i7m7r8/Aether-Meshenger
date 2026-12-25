@@ -952,14 +952,26 @@ impl Vp8ReorderAssembler {
             return Vec::new();
         }
         let missing_set: BTreeSet<u64> = missing.iter().copied().collect();
-        // A new gap run starts when a missing sequence appears
-        // that was not already being tracked.
-        if missing
+        // A new gap run starts at a missing sequence whose
+        // predecessor is not missing. Count it only when that
+        // run was not already being tracked: one lost burst is
+        // one gap, however many packets it spans, and a report
+        // cap that defers the rest of a run does not open a
+        // second gap.
+        let new_gap_runs = missing
             .iter()
-            .any(|seq| !self.reported_missing.contains(seq))
-            && self.reported_missing.is_empty()
-        {
-            self.stats.gaps = self.stats.gaps.saturating_add(1);
+            .filter(|seq| {
+                let run_start = seq
+                    .checked_sub(1)
+                    .is_none_or(|prev| !missing_set.contains(&prev));
+                run_start && !self.reported_missing.contains(seq)
+            })
+            .count();
+        if new_gap_runs > 0 {
+            self.stats.gaps = self
+                .stats
+                .gaps
+                .saturating_add(u64::try_from(new_gap_runs).unwrap_or(u64::MAX));
         }
         self.reported_missing
             .retain(|seq| missing_set.contains(seq));
