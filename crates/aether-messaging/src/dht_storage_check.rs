@@ -312,6 +312,11 @@ pub fn assess(
             return StorageAction::CheckNow { urgent: true };
         }
     }
+    if thin && stale_check {
+        // Thin replication: verify what is actually stored before
+        // spending an unconditional churn re-seed.
+        return StorageAction::CheckNow { urgent: true };
+    }
     if entry.last_published_millis == 0
         || entry.last_published_millis > now_millis
         || now_millis.saturating_sub(entry.last_published_millis) >= AUTO_SEED_INTERVAL_MILLIS

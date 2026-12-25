@@ -679,8 +679,9 @@ mod tests {
         // Same-millisecond: media beats none, greater
         // descriptor beats lesser, identical re-delivery
         // no-ops even if preview bytes differ.
-        let plain = StoryDraft::local_edit(None, "", 0, 6_000);
+        let plain = StoryDraft::local_edit(None, "sunset", 0, 6_000);
         let mut with_media = staged.clone();
+        with_media.body = "sunset".into();
         with_media.updated_millis = 6_000;
         assert!(plain.synced_wins(&with_media));
         assert!(!with_media.synced_wins(&plain));

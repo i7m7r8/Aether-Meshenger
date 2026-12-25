@@ -39,9 +39,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{MessagingError, Result};
 
-/// Folder name length has no fixed limit (Jami-style);
-/// kept as `usize::MAX` for API compatibility.
-pub const FOLDER_NAME_MAX_LEN: usize = usize::MAX;
+/// Folder name length cap (characters).
+pub const FOLDER_NAME_MAX_LEN: usize = 32;
 
 /// Custom folders have no fixed count limit (Jami-style);
 /// the tab strip scrolls, storage is the only bound.
@@ -359,6 +358,11 @@ pub fn validate_folder_name(name: &str) -> Result<String> {
             "folder name must not contain control characters".to_string(),
         ));
     }
+    if trimmed.chars().count() > FOLDER_NAME_MAX_LEN {
+        return Err(MessagingError::Invalid(format!(
+            "folder name must be at most {FOLDER_NAME_MAX_LEN} characters"
+        )));
+    }
     // Reserved: smart-folder codes and the built-in tab names
     // would make the chat-list filter ambiguous.
     if trimmed.starts_with("__")
@@ -418,6 +422,12 @@ pub fn load_folder_table(store: &Store) -> Result<FolderTable> {
             .cmp(&b.name.to_lowercase())
             .then_with(|| a.name.cmp(&b.name))
     });
+    // Renumber to the sorted order: normalise sorts by
+    // sort_order first, and the creation order above follows
+    // conversation insertion, not the alphabetical tab order.
+    for (position, folder) in table.folders.iter_mut().enumerate() {
+        folder.sort_order = u32::try_from(position).unwrap_or(u32::MAX);
+    }
     table.normalise();
     save_folder_table(store, &table)?;
     Ok(table)

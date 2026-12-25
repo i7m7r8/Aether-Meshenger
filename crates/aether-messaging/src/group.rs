@@ -1491,7 +1491,7 @@ mod tests {
         }
         // Debug never prints secret or usable key.
         let shown = format!("{group:?}");
-        assert!(shown.contains("epoch_bound: true"), "{shown}");
+        assert!(shown.contains("epoch_binding: true"), "{shown}");
         assert!(
             !shown.contains(&format!("{:?}", group.epoch_secret)),
             "{shown}"

@@ -1413,8 +1413,13 @@ impl PerPeerSyncBudgets {
     /// cannot mint budget.
     pub fn refund(&mut self, peer: &str, bytes: u64, commits: u64, now_millis: u64) {
         if let Some(window) = self.peers.get_mut(peer) {
-            if now_millis >= window.window_start_millis
-                && now_millis - window.window_start_millis >= self.budget.window_millis
+            // No-op unless the peer's current window was already
+            // open before `now_millis`: an elapsed window, or one
+            // that only just opened at `now_millis`, cannot own
+            // the failed reservation's spend, so a late refund
+            // must not credit the fresh window.
+            if now_millis <= window.window_start_millis
+                || now_millis - window.window_start_millis >= self.budget.window_millis
             {
                 return;
             }

@@ -815,6 +815,16 @@ impl StoryBook {
                 }) {
                     return StoryOutcome::Ignored;
                 }
+                // Only the author can delete a live story: a delete
+                // naming another author's story is ignored, not a
+                // Deleted outcome.
+                if self
+                    .stories
+                    .iter()
+                    .any(|story| story.id == frame.story_id && story.author != envelope_sender)
+                {
+                    return StoryOutcome::Ignored;
+                }
                 self.stories.retain(|story| {
                     !(story.id == frame.story_id && story.author == envelope_sender)
                 });

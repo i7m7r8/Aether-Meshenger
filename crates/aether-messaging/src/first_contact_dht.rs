@@ -662,12 +662,18 @@ pub async fn fetch_chunked(
     let manifest = match dht.lookup_record(&manifest_key, None, timeout).await {
         RecordLookup::Found(record) => match ChunkManifest::decode(&record.value) {
             Ok(manifest)
-                if manifest.kind == kind
-                    && manifest.slot == slot
-                    && manifest.epoch == epoch
-                    && manifest.is_live(now_millis) =>
+                if manifest.kind == kind && manifest.slot == slot && manifest.epoch == epoch =>
             {
-                manifest
+                if manifest.is_live(now_millis) {
+                    manifest
+                } else {
+                    // Expired (or not yet valid) at the source:
+                    // absent, not forged. The slot still carries
+                    // a genuine manifest until its epoch rotates
+                    // out of the fetch window, so it must read
+                    // as NotFound rather than Invalid.
+                    return Ok(ChunkedFetch::NotFound);
+                }
             }
             _ => {
                 return Ok(ChunkedFetch::Invalid(
