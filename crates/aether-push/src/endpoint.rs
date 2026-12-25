@@ -235,8 +235,7 @@ impl PushEndpoint {
             .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | '/' | '?' | '#'))
         {
             return Err(PushError::InvalidEndpoint(
-                "FCM token must not contain whitespace/control or ';', '/', '?' or '#'"
-                    .to_string(),
+                "FCM token must not contain whitespace/control or ';', '/', '?' or '#'".to_string(),
             ));
         }
         Ok(())
