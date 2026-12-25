@@ -189,9 +189,13 @@ impl PushEndpoint {
     }
 
     /// Validate an FCM registration token + project id: both
-    /// non-empty, no whitespace/control or `;`, token at most
-    /// 4096 chars (FCM tokens are ~150 chars; the bound only
-    /// rejects garbage). The project id additionally refuses
+    /// non-empty, no whitespace/control or URL-path breakers
+    /// (`;`, `/`, `?`, `#`), token at most 4096 chars (FCM
+    /// tokens are ~150 chars; the bound only rejects garbage).
+    /// The token becomes the last path segment of the FCM v1
+    /// send URL, so it must refuse the same separators as a
+    /// GMS token; accepting one let a malformed registration
+    /// overwrite a valid endpoint. The project id additionally refuses
     /// URL-path breakers (`/`, `?`, `#`, `%`): it is
     /// interpolated into the FCM v1 send URL path, so a
     /// peer-supplied id must not redirect the credentialed
@@ -228,10 +232,11 @@ impl PushEndpoint {
         }
         if token
             .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == ';')
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, ';' | '/' | '?' | '#'))
         {
             return Err(PushError::InvalidEndpoint(
-                "FCM token must not contain whitespace/control or ';'".to_string(),
+                "FCM token must not contain whitespace/control or ';', '/', '?' or '#'"
+                    .to_string(),
             ));
         }
         Ok(())
@@ -701,6 +706,13 @@ mod tests {
         // Project id still may not carry the separator.
         assert!(PushEndpoint::validate_fcm("bad:project", colon_token).is_err());
         assert!(PushEndpoint::validate_fcm(FCM_PROJECT, "bad token").is_err());
+        // URL-path breakers in an FCM token stay refused, like GMS.
+        for bad in ["a/b", "a?b", "a#b", "a;b", "a b", ""] {
+            assert!(
+                PushEndpoint::validate_fcm(FCM_PROJECT, bad).is_err(),
+                "{bad}"
+            );
+        }
 
         let keys = crate::GmsKeys::generate().unwrap();
         let gms = PushEndpoint::Gms {
