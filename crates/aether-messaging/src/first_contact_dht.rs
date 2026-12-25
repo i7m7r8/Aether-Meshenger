@@ -246,10 +246,16 @@ pub fn publish_stamp(caller_now_millis: u64, real_now_millis: u64) -> u64 {
 pub fn record_fetch_epochs(now_millis: u64, ttl_millis: u64) -> Vec<u64> {
     let epoch = first_contact_epoch(now_millis);
     let back = ttl_millis / FIRST_CONTACT_EPOCH_MILLIS;
-    // E+1 too: an owner clock ahead within skew publishes
-    // into the next epoch before our midnight.
-    let mut epochs = vec![epoch.saturating_add(1)];
-    epochs.extend((0..=back).filter_map(|offset| epoch.checked_sub(offset)));
+    // Current epoch FIRST: callers treat index 0 as the
+    // current epoch and stop on its match. Fetching the
+    // never-published next epoch first made every identity
+    // fetch scan an empty slot on the real DHT (seconds of
+    // lookup time each) before the live record, exhausting
+    // the scan deadline. E+1 follows for an owner clock
+    // ahead of ours (published into the next epoch), older
+    // epochs last, newest first.
+    let mut epochs = vec![epoch, epoch.saturating_add(1)];
+    epochs.extend((1..=back).filter_map(|offset| epoch.checked_sub(offset)));
     epochs
 }
 
@@ -1707,11 +1713,13 @@ pub fn inbox_poll_epochs(now_millis: u64, archive: bool) -> Vec<u64> {
     } else {
         1
     };
-    // Next epoch too: a sender clock ahead of ours
-    // publishes into E+1, which was never polled until
-    // our epoch caught up (skew = permanent delay).
-    let mut epochs = vec![epoch.saturating_add(1)];
-    epochs.extend((0..=back).filter_map(|offset| epoch.checked_sub(offset)));
+    // Current epoch FIRST (a fresh request must not queue
+    // behind skew/older copies under the ingest cap). Next
+    // epoch too: a sender clock ahead of ours publishes
+    // into E+1, which was never polled until our epoch
+    // caught up (skew = permanent delay). Older epochs last.
+    let mut epochs = vec![epoch, epoch.saturating_add(1)];
+    epochs.extend((1..=back).filter_map(|offset| epoch.checked_sub(offset)));
     epochs
 }
 
@@ -1758,6 +1766,7 @@ async fn poll_inbox_epochs(
     // not sixteen slot failures.
     fingerprint_bytes(own_fingerprint)?;
     let epochs = inbox_poll_epochs(now_millis, archive);
+    let current_epoch = first_contact_epoch(now_millis);
     let mut pending = FuturesUnordered::new();
     for epoch in epochs {
         for slot in 0..INBOX_SLOTS {
@@ -1781,10 +1790,16 @@ async fn poll_inbox_epochs(
     while let Some(fetch) = pending.next().await {
         out.push(fetch);
     }
-    // urgent-rx: current epoch first — previous-epoch
-    // garbage/stale deposits must not consume the ingest
-    // cap ahead of a fresh current-epoch request.
-    out.sort_by_key(|fetch| (std::cmp::Reverse(fetch.epoch), fetch.slot));
+    // urgent-rx: current epoch first — skew (E+1) and
+    // previous-epoch garbage/stale deposits must not consume
+    // the ingest cap ahead of a fresh current-epoch request.
+    out.sort_by_key(|fetch| {
+        (
+            fetch.epoch != current_epoch,
+            std::cmp::Reverse(fetch.epoch),
+            fetch.slot,
+        )
+    });
     Ok(out)
 }
 
@@ -2399,21 +2414,22 @@ mod tests {
         // current + previous.
         let epoch = 20_000u64;
         let now = (epoch + 7) * FIRST_CONTACT_EPOCH_MILLIS + FIRST_CONTACT_EPOCH_MILLIS - 1;
+        // Current epoch first, then the skew epoch (E+1),
+        // then older epochs newest first.
         assert_eq!(
             inbox_poll_epochs(now, false),
-            vec![epoch + 8, epoch + 7, epoch + 6]
+            vec![epoch + 7, epoch + 8, epoch + 6]
         );
-        assert_eq!(
-            inbox_poll_epochs(now, true),
-            (0..=8).map(|offset| epoch + 8 - offset).collect::<Vec<_>>()
-        );
+        let mut archive = vec![epoch + 7, epoch + 8];
+        archive.extend((0..=6).rev().map(|offset| epoch + offset));
+        assert_eq!(inbox_poll_epochs(now, true), archive);
         assert_eq!(inbox_poll_epochs(now, true).len(), 9);
         // Epoch 0/1 never underflow; next epoch always polled.
-        assert_eq!(inbox_poll_epochs(0, false), vec![1, 0]);
-        assert_eq!(inbox_poll_epochs(0, true), vec![1, 0]);
+        assert_eq!(inbox_poll_epochs(0, false), vec![0, 1]);
+        assert_eq!(inbox_poll_epochs(0, true), vec![0, 1]);
         assert_eq!(
             inbox_poll_epochs(FIRST_CONTACT_EPOCH_MILLIS, true),
-            vec![2, 1, 0]
+            vec![1, 2, 0]
         );
     }
 
@@ -2444,7 +2460,7 @@ mod tests {
         let fetch_now = (epoch + 2) * FIRST_CONTACT_EPOCH_MILLIS + FIRST_CONTACT_EPOCH_MILLIS - 1;
         assert_eq!(
             record_fetch_epochs(fetch_now, IDENTITY_RECORD_TTL_MILLIS),
-            vec![epoch + 3, epoch + 2, epoch + 1, epoch]
+            vec![epoch + 2, epoch + 3, epoch + 1, epoch]
         );
         // Deposit TTL window matches the archive poll.
         // Archive poll = TTL window plus next epoch (skew).
@@ -2455,11 +2471,11 @@ mod tests {
         // Epoch 0/1 never underflow or repeat.
         assert_eq!(
             record_fetch_epochs(0, IDENTITY_RECORD_TTL_MILLIS),
-            vec![1, 0]
+            vec![0, 1]
         );
         assert_eq!(
             record_fetch_epochs(FIRST_CONTACT_EPOCH_MILLIS, IDENTITY_RECORD_TTL_MILLIS),
-            vec![2, 1, 0]
+            vec![1, 2, 0]
         );
     }
 

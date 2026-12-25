@@ -9,11 +9,11 @@
 //! peers). On a phone at 12% on metered mobile data the same
 //! cadence is how the app earns an uninstall. This module is
 //! the pure policy that maps the device state to a
-//! [`NodeSchedule`]; the caller owns the timers and re-evaluates
+//! `NodeSchedule`; the caller owns the timers and re-evaluates
 //! whenever the platform reports a battery or network change.
 //!
 //! One invariant is not negotiable: the announce interval
-//! never exceeds [`MAX_ANNOUNCE_INTERVAL`] (30 minutes). The
+//! never exceeds `MAX_ANNOUNCE_INTERVAL` (30 minutes). The
 //! published DHT record has a one-hour TTL (see
 //! `DHT_RECORD_TTL_SECS` in `aether-p2p`), so announcing at
 //! least twice per TTL means one failed publish still leaves
@@ -183,7 +183,7 @@ pub struct NodeSchedule {
     /// The mode this schedule came from.
     pub mode: NodeMode,
     /// How often to re-announce (republish) our DHT record.
-    /// Never longer than [`MAX_ANNOUNCE_INTERVAL`].
+    /// Never longer than `MAX_ANNOUNCE_INTERVAL`.
     pub announce_interval: Duration,
     /// How often to heartbeat connected peers (presence /
     /// keepalive).

@@ -7,12 +7,12 @@
 //! (desktop exposes the same tree through AccessKit). This module
 //! is the missing bridge, in three parts:
 //!
-//! 1. **Snapshot** ([`collect_snapshot`]): walk Slint's accessible
+//! 1. **Snapshot** (`collect_snapshot`): walk Slint's accessible
 //!    tree through the public `ElementHandle` API
 //!    (`i-slint-backend-testing`, pinned to the same 1.19.1 as
 //!    Slint itself; only its element-traversal half is used, never
 //!    its testing backend) and flatten every visible accessible
-//!    element into a [`BridgeNode`] — physical-pixel bounds, an
+//!    element into a `BridgeNode` — physical-pixel bounds, an
 //!    Android class name mapped from the Slint role, label, value,
 //!    checked/selected/enabled state, range info and the actions
 //!    the element supports. Traversal needs Slint debug info in
@@ -43,8 +43,8 @@
 //! converting Android's UTF-16 offsets to Slint's UTF-8 byte
 //! offsets. `ElementHandle` exposes no cursor getter, so the
 //! bridge tracks selection itself from the actions it applies
-//! (see [`TextFieldState`]); typing through the IME is followed
-//! by the append heuristic in [`overlay_text_state`].
+//! (see `TextFieldState`); typing through the IME is followed
+//! by the append heuristic in `overlay_text_state`.
 //!
 //! Long-press surfaces: Slint has no accessible long-press or
 //! custom-action callback, so a `GestureArea` whose long-press
@@ -95,7 +95,7 @@
 //! its model is a paged window, not the whole history. The
 //! emoji grid declares a flat index/count per cell plus an
 //! `aether-grid:<columns>` marker id (see
-//! [`GRID_ACCESSIBLE_ID_PREFIX`]), which the bridge folds
+//! `GRID_ACCESSIBLE_ID_PREFIX`), which the bridge folds
 //! into true row/column collection info; cells disagreeing
 //! on the column count leave both dimensions and positions
 //! unknown rather than folding by a guessed width.
@@ -276,7 +276,7 @@ pub struct BridgeNode {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub hint: String,
     /// The field currently holds input focus (bridge-tracked;
-    /// see [`TextFieldState`]).
+    /// see `TextFieldState`).
     #[serde(skip_serializing_if = "is_false")]
     pub focused: bool,
     /// Selection start in UTF-16 code units (Android's offset
@@ -506,7 +506,7 @@ pub fn collection_item_position(horizontal: bool, index: usize) -> (i32, i32) {
 
 /// Android collection dimensions for a grid whose cells
 /// declare a flat index, a total cell count and a column
-/// count (the [`GRID_ACCESSIBLE_ID_PREFIX`] marker):
+/// count (the `GRID_ACCESSIBLE_ID_PREFIX` marker):
 /// `(row_count, column_count)`. The column count is declared
 /// by the marker itself, so it is reported even when the
 /// total is unknown; the row count is the total folded by
@@ -601,7 +601,7 @@ pub fn android_class_name(role: AccessibleRole) -> &'static str {
 
 /// Whether a role is activated by TalkBack double-tap. Text and
 /// images are read-only stops; containers are not stops at all
-/// unless labelled (filtered in [`collect_snapshot`]).
+/// unless labelled (filtered in `collect_snapshot`).
 #[must_use]
 pub fn role_is_activatable(role: AccessibleRole) -> bool {
     matches!(
@@ -1594,7 +1594,7 @@ fn dispatch_centre_tap(window: &slint::Window, element: &ElementHandle) {
 /// Invoke one queued action against the snapshot handles and
 /// nodes Java was serving. Returns false when the node id is
 /// stale or the action is unknown — the caller logs and moves
-/// on. Text-field actions update the tracked [`TextFieldState`]
+/// on. Text-field actions update the tracked `TextFieldState`
 /// so the next snapshot reports focus and selection.
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 pub fn apply_action<S: std::hash::BuildHasher>(

@@ -8,19 +8,19 @@
 //! into a different claim. The surfaces migrated here (retry
 //! chip / session blocker, the main per-page error lines via
 //! `show_error`, the connectivity banner and the global queued
-//! surface) instead carry a typed [`UiError`] (alias
+//! surface) instead carry a typed `UiError` (alias
 //! `StatusCause` for status surfaces): a stable machine code,
 //! whether retrying can help, the one action the user can
 //! take, and exhaustive EN/BN
 //! arms — adding a variant without both translations does not
 //! compile. Legacy free-text errors still arriving at
 //! `show_error` are classified once at that boundary
-//! ([`UiError::classify_legacy`]); anything unrecognised renders
+//! (`UiError::classify_legacy`); anything unrecognised renders
 //! as an honest generic with its code and the original detail
 //! kept verbatim, never a guessed cause.
 //!
 //! i18n structure (slice15): strings this slice touches live in
-//! one key -> locale table ([`StringKey`] / [`localized`]) on
+//! one key -> locale table (`StringKey` / `localized`) on
 //! the Rust side, mirrored key-for-key in `ui/strings.slint`
 //! for the Slint side; a parity test ties the two together.
 //! Extraction plan for the remaining ~900 keys: move each
@@ -356,9 +356,9 @@ pub(crate) const fn localized(key: StringKey, bn: bool) -> &'static str {
 /// `lib.rs` so its contracts are integration-testable, and
 /// the action a cause offers is part of that contract —
 /// `CheckConnection` is constructed in production by
-/// [`UiError::action`] for the device-offline /
-/// DHT-unreachable causes (built by [`Connectivity::cause`]
-/// and by [`UiError::classify_legacy`]) and rendered on the
+/// `UiError::action` for the device-offline /
+/// DHT-unreachable causes (built by `Connectivity::cause`
+/// and by `UiError::classify_legacy`) and rendered on the
 /// queue strip / error line, never a test-only variant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiAction {

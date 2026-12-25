@@ -124,7 +124,7 @@ pub struct PqKeyAnnouncement {
     /// Sender's PQ epoch (increments at every rotation); stale
     /// announcements arriving late never replace a newer key.
     pub epoch: u64,
-    /// Identifier of `encapsulation_key` (see [`pq_key_id`]).
+    /// Identifier of `encapsulation_key` (see `pq_key_id`).
     pub key_id: [u8; PQ_KEY_ID_LEN],
     /// ML-KEM-768 encapsulation key (1184 bytes).
     pub encapsulation_key: Vec<u8>,

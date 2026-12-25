@@ -2911,7 +2911,9 @@ async fn fetch_identity_record_slots(
     let mut saw_timeout = false;
     let mut mismatched: Option<Box<aether_messaging::first_contact_dht::IdentityRecord>> = None;
     let epochs = record_fetch_epochs(now, IDENTITY_RECORD_TTL_MILLIS);
-    let current_epoch = epochs.first().copied();
+    // Explicit: the fast-return epoch is the wall-clock current
+    // epoch, never assumed from the returned order.
+    let current_epoch = Some(first_contact_epoch(now));
     let mut best_match: Option<(
         u64,
         Box<aether_messaging::first_contact_dht::IdentityRecord>,
