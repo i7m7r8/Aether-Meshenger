@@ -12,7 +12,7 @@
 //! Storage: a poll is one `MessageRecord` with kind `"poll"`
 //! (its body is the question, so the message list, search index
 //! and disappearing-message sweep treat it like any other
-//! message) plus one [`PollRecord`](aether_store::records::PollRecord)
+//! message) plus one [`PollRecord`]
 //! holding the options, ballots and closed flag, keyed by poll id
 //! (= the poll message id).
 //!

@@ -1197,7 +1197,7 @@ impl MessagingSession {
     /// Replay: an Initiate payload already accepted from this
     /// peer never reinstalls a ratchet. A retransmission of the
     /// most recent one gets the same Respond frame back —
-    /// rate-bounded (extra8, [`MAX_REPLY_ELICITATIONS_BURST`]):
+    /// rate-bounded (extra8, `MAX_REPLY_ELICITATIONS_BURST`):
     /// past a small burst, further copies inside the cooldown
     /// fail [`crate::MessagingError::Transient`] instead of
     /// eliciting another outbound reply per copy; an older

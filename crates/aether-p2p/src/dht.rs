@@ -449,13 +449,13 @@ fn bootstrap_seed() -> usize {
 /// The bootstrap window for the next default DHT client: a
 /// rotating [`DHT_BOOTSTRAP_WINDOW`] of [`DHT_BOOTSTRAP_NODES`],
 /// health-ordered with repeatedly-failing routers swapped out
-/// (see [`select_bootstrap_window`]). Successive calls stride
+/// (see `select_bootstrap_window`). Successive calls stride
 /// three routers, so the two default clients in one process
 /// (pkarr discovery + rendezvous) together cover all nine, and a
 /// rebuild after a failed join tries a different window instead
 /// of hammering the same possibly-blocked hostnames. The starting
 /// offset is seeded once per process from time and pid
-/// ([`bootstrap_seed`]) so the worldwide fleet spreads
+/// (`bootstrap_seed`) so the worldwide fleet spreads
 /// across routers instead of synchronising on one.
 #[must_use]
 pub fn rotated_bootstrap_nodes() -> Vec<String> {

@@ -9,7 +9,7 @@
 //! (`created_millis == 0`) never invents a time.
 //!
 //! Wire: delivered/read keep riding the existing
-//! [`Receipt`](crate::types::Receipt) envelope field (the
+//! [`Receipt`] envelope field (the
 //! session now surfaces it in `HandledFrame.receipt` instead of
 //! discarding the time); viewed/played (and optionally
 //! read/delivered) ride a [`SeenEventFrame`] `CustomFrame` of

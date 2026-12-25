@@ -317,7 +317,7 @@ impl FallbackStage {
 /// Both sides know an epoch instant (for example the
 /// timestamp inside the signed DHT record or the deposit
 /// they just exchanged). The burst window opens at
-/// `epoch + offset(role)` and lasts [`WINDOW`]. The
+/// `epoch + offset(role)` and lasts [`SIMULTANEOUS_WINDOW`]. The
 /// controlled side starts first so its outbound packets
 /// open its NAT filtering before the controlling side's
 /// checks land.

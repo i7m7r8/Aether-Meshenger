@@ -1371,8 +1371,8 @@ impl RendezvousDht {
     /// filtered/deduplicated/capped by [`filter_candidates`]
     /// and remain unauthenticated claims.
     ///
-    /// A fresh cached answer (see [`LOOKUP_CACHE_POSITIVE_TTL`]
-    /// / [`LOOKUP_CACHE_NEGATIVE_TTL`]) returns immediately —
+    /// A fresh cached answer (see `LOOKUP_CACHE_POSITIVE_TTL`)
+    /// / `LOOKUP_CACHE_NEGATIVE_TTL`) returns immediately —
     /// presence refresh, queue flush and call setup resolve
     /// the same infohashes back to back, and only the first
     /// of them should pay the iterative query. A cache hit in
@@ -1762,7 +1762,7 @@ impl RendezvousDht {
     /// only when every query completed.
     ///
     /// Early return: once any epoch yields candidates, only
-    /// [`LOOKUP_EARLY_EXIT_GRACE`] remains for the other epochs.
+    /// `LOOKUP_EARLY_EXIT_GRACE` remains for the other epochs.
     /// Waiting for the slowest epoch (an empty previous/next
     /// epoch routinely burns the caller's whole 4 s timeout)
     /// delayed every dial — message and call alike — long

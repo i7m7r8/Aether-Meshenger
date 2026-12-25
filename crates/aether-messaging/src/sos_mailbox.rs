@@ -151,7 +151,7 @@ fn verified_sos_frame(frame: &CustomFrame) -> bool {
 
 /// Encode an SOS custom frame as a mailbox payload.
 /// `None` when the frame is not a verified SOS frame
-/// (see [`verified_sos_frame`]).
+/// (see `verified_sos_frame`).
 #[must_use]
 pub fn sos_mailbox_payload(frame: &CustomFrame) -> Option<Vec<u8>> {
     if !verified_sos_frame(frame) {
