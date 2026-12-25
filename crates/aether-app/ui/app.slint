@@ -14726,7 +14726,7 @@ export component AppWindow inherits Window {
                         Text { text: row.detail; font-size: 11px * Theme.font-scale; color: col-muted; overflow: elide; }
                     }
                     Rectangle {
-                        width: 96px; height: 40px; border-radius: 20px; background: col-raised;
+                        width: 96px; height: 48px; border-radius: 24px; background: col-raised;
                         Text { text: S.unblock; font-size: 13px * Theme.font-scale; color: col-text; horizontal-alignment: center; vertical-alignment: center; }
                         TouchArea { accessible-role: button; accessible-label: S.unblock;
                             accessible-action-default => { root.unblock-contact(row.detail); }

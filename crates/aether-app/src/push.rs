@@ -4409,10 +4409,10 @@ fn contact_notification_action_current_resolved<'a>(
     room_redeemed: impl Fn(&str) -> bool,
     notification_conversation_id: &str,
 ) -> bool {
+    use aether_messaging::contact::ContactState;
     if raw_peer_id.trim().is_empty() {
         return false;
     }
-    use aether_messaging::contact::ContactState;
     let entries: Vec<(&str, &aether_messaging::contact::ContactEntry)> =
         entries.into_iter().collect();
     let entry_of = |key: &str| {

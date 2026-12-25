@@ -804,7 +804,7 @@ mod declined_redeposit_tests {
         // Re-deposit inside the cooldown: identity observed
         // before admission, contact row has a safety number,
         // contact book says Declined.
-        let redeposit_at = declined_at + 60_000;
+        let redeposit_at = declined_at + DECLINE_COOLDOWN_MILLIS / 2;
         let record = book.get(PEER).unwrap();
         let decline_evidence = record.discard_requests_until_millis > 0
             || redeposit_at < record.request_cooldown_until_millis;

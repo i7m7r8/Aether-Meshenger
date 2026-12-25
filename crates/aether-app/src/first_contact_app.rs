@@ -180,6 +180,8 @@ const MAX_INGEST_PER_ROUND: usize = 8;
 /// globals, instance A's deposit claim suppressed instance
 /// B's initiation and their publish stamps overwrote each
 /// other.
+type KnownMemberships = HashMap<String, (String, u64, Vec<(String, String)>)>;
+
 #[derive(Default)]
 pub(crate) struct FirstContactState {
     last_round_millis: AtomicU64,
@@ -335,7 +337,7 @@ pub(crate) struct FirstContactState {
     /// rotated signed prekey repeated undecryptable.
     recreation_refetch_targets: Mutex<HashSet<String>>,
     /// slice1: verified device lists for fan-out planning.
-    known_memberships: Mutex<HashMap<String, (String, u64, Vec<(String, String)>)>>,
+    known_memberships: Mutex<KnownMemberships>,
     create_attempts: Mutex<HashMap<String, u64>>,
     /// Per-peer stamp of the last missing-fingerprint
     /// re-resolve attempt. Separate ledger from
@@ -4541,10 +4543,9 @@ async fn prelim_membership_discovery(
                 Duration::from_secs(8),
             )
             .await
+        && note_known_membership(fc, peer_id, &membership)
     {
-        if note_known_membership(fc, peer_id, &membership) {
-            fetch_device_announcements(state, fc, dht, peer_id, &membership, now).await;
-        }
+        fetch_device_announcements(state, fc, dht, peer_id, &membership, now).await;
     }
     identity_fetch
 }

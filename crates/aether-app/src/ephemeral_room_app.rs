@@ -1157,49 +1157,48 @@ pub fn refresh_rooms(app: &AppWindow, state: &AppState) {
         })
         .cloned()
         .collect();
-    if !repair_records.is_empty() {
-        if let Some(state_arc) = state.arc_self() {
-            let weak = app.as_weak();
-            std::thread::spawn(move || {
-                for record in &repair_records {
-                    let Some(peer) = record.redeemed_by.as_deref() else {
-                        continue;
-                    };
-                    let contact_entry =
-                        redeemer_contact_entry(&state_arc, peer, record.created_millis);
-                    let contact_state = contact_entry.map(|(contact_state, _)| contact_state);
-                    if !room_repair_needed(
-                        record.state,
-                        Some(peer),
-                        contact_state,
-                        record.created_millis,
-                        contact_entry.map(|(_, updated_millis)| updated_millis),
-                    ) {
-                        continue;
-                    }
-                    warn!(
-                        "ephemeral room {} redeemed by {peer} but contact book is {}; surfacing Accept",
-                        record.pseudonym,
-                        book_state_label(contact_state)
-                    );
-                    let surfaced = crate::contact_presence::surface_room_redeem_request(
-                        &state_arc,
-                        Some(&weak),
-                        peer,
-                        &record.pseudonym,
-                        record.created_millis,
-                    );
-                    if !surfaced {
-                        // Release the claim so the next
-                        // repaint retries instead of hiding
-                        // Accept for the whole 60s window.
-                        if let Ok(mut claims) = ROOM_REPAIR_CLAIMS.lock() {
-                            claims.remove(&record.room_id.to_string());
-                        }
+    if !repair_records.is_empty()
+        && let Some(state_arc) = state.arc_self()
+    {
+        let weak = app.as_weak();
+        std::thread::spawn(move || {
+            for record in &repair_records {
+                let Some(peer) = record.redeemed_by.as_deref() else {
+                    continue;
+                };
+                let contact_entry = redeemer_contact_entry(&state_arc, peer, record.created_millis);
+                let contact_state = contact_entry.map(|(contact_state, _)| contact_state);
+                if !room_repair_needed(
+                    record.state,
+                    Some(peer),
+                    contact_state,
+                    record.created_millis,
+                    contact_entry.map(|(_, updated_millis)| updated_millis),
+                ) {
+                    continue;
+                }
+                warn!(
+                    "ephemeral room {} redeemed by {peer} but contact book is {}; surfacing Accept",
+                    record.pseudonym,
+                    book_state_label(contact_state)
+                );
+                let surfaced = crate::contact_presence::surface_room_redeem_request(
+                    &state_arc,
+                    Some(&weak),
+                    peer,
+                    &record.pseudonym,
+                    record.created_millis,
+                );
+                if !surfaced {
+                    // Release the claim so the next
+                    // repaint retries instead of hiding
+                    // Accept for the whole 60s window.
+                    if let Ok(mut claims) = ROOM_REPAIR_CLAIMS.lock() {
+                        claims.remove(&record.room_id.to_string());
                     }
                 }
-            });
-        }
+            }
+        });
     }
     let items: Vec<EphemeralRoomItem> = records
         .iter()

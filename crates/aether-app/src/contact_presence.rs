@@ -1997,10 +1997,8 @@ fn heal_book_entries(entries: &[(bool, ContactState, u64)]) -> Option<ContactSta
         .find(|entry| entry.0)
         .map(|entry| (entry.1, entry.2));
     for entry in entries.iter().filter(|entry| !entry.0) {
-        result = match heal_book_state(result, Some((entry.1, entry.2))) {
-            Some(state) => Some((state, result.map_or(entry.2, |(_, at)| at.max(entry.2)))),
-            None => None,
-        };
+        result = heal_book_state(result, Some((entry.1, entry.2)))
+            .map(|state| (state, result.map_or(entry.2, |(_, at)| at.max(entry.2))));
     }
     result.map(|(state, _)| state)
 }

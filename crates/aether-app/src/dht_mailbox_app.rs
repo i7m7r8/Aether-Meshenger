@@ -1846,6 +1846,8 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
             Option<std::result::Result<Option<Vec<u8>>, String>>,
         ),
     }
+    static MAILBOX_LAST_REWOUND: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(usize::MAX);
     let now = now_millis();
     let epoch = mailbox_epoch(now);
     // Persisted refused backoff in before any fetch
@@ -1965,8 +1967,6 @@ async fn fetch_incoming(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore)
     // blocked / refused-backoff / busy peer) otherwise
     // pins the cursor and peers outside the window are
     // never scanned.
-    static MAILBOX_LAST_REWOUND: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(usize::MAX);
     if hits.is_empty() {
         MAILBOX_LAST_REWOUND.store(usize::MAX, Ordering::SeqCst);
     } else if MAILBOX_LAST_REWOUND.swap(scan_start, Ordering::SeqCst) != scan_start {
