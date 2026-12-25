@@ -1,0 +1,32 @@
+name: hotfix
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  docfix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - run: sh tools/decode-assets.sh
+      - name: Apply patch
+        run: python3 hotfix.py
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux system dependencies (Slint / audio / screen capture)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libfreetype6-dev pkg-config libopus-dev libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libasound2-dev libv4l-dev libgbm-dev
+      - name: Check docs
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps
+      - name: Commit and push
+        run: |
+          rm -f hotfix.py .github/workflows/hotfix.yml
+          git config user.name "i7m7r8"
+          git config user.email "imran.neonbati@proton.me"
+          git add -A
+          git commit -m "docs: fix rustdoc -D warnings link error in aether-crypto"
+          git push origin HEAD:main
