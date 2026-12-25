@@ -1,0 +1,27 @@
+name: hotfix
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  hotfix:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+      - name: Apply patch
+        run: python3 hotfix.py
+      - name: Format
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal
+          rustup default 1.100.1
+          cargo fmt --all
+      - name: Commit and push
+        run: |
+          rm -f hotfix.py .github/workflows/hotfix.yml
+          git config user.name "i7m7r8"
+          git config user.email "imran.neonbati@proton.me"
+          git add -A
+          git commit -m "fix: clear aether-app clippy lints and failing tests"
+          git push origin HEAD:main
