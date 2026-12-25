@@ -28,5 +28,5 @@ jobs:
           git config user.name "i7m7r8"
           git config user.email "imran.neonbati@proton.me"
           git add -A
-          git commit -m "docs: fix rustdoc -D warnings link error in aether-crypto"
+          git commit -m "fix: current-first inbox poll epochs + rustdoc link fixes"
           git push origin HEAD:main
