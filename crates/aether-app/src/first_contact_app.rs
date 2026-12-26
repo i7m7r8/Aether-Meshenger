@@ -2261,11 +2261,11 @@ fn start_deposit_lane(state: &Arc<AppState>) {
     if no_dht != 0 && now.saturating_sub(no_dht) < 15_000 {
         return;
     }
-    fc.deposit_lane_heartbeat_millis
-        .store(now, Ordering::SeqCst);
-    if fc.deposit_lane_running.swap(true, Ordering::SeqCst)
-        && !round_stale(fc.deposit_lane_heartbeat_millis.load(Ordering::SeqCst), now)
-    {
+    // Read the running lane's heartbeat before claiming:
+    // stamping it here first would make a wedged lane
+    // look forever fresh and block stale takeover.
+    let heartbeat = fc.deposit_lane_heartbeat_millis.load(Ordering::SeqCst);
+    if fc.deposit_lane_running.swap(true, Ordering::SeqCst) && !round_stale(heartbeat, now) {
         return;
     }
     fc.deposit_lane_starts.fetch_add(1, Ordering::SeqCst);
