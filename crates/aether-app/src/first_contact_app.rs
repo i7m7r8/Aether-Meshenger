@@ -206,7 +206,7 @@ pub(crate) struct FirstContactState {
     deposit_lane_heartbeat_millis: AtomicU64,
     deposit_lane_no_dht_millis: AtomicU64,
     deposit_lane_starts: AtomicU64,
-    /// Single ownership token for drive_pending_deposits:
+    /// Single ownership token for `drive_pending_deposits`:
     /// lane and round deposits phase never drive at once.
     deposits_driving: AtomicBool,
     deposits_drive_generation: AtomicU64,
@@ -2201,7 +2201,7 @@ pub(crate) fn wake_poll(state: &Arc<AppState>) {
     start_round(state, RoundPriority::InboxFirst);
 }
 
-/// Ownership token for one drive_pending_deposits run.
+/// Ownership token for one `drive_pending_deposits` run.
 /// Generation + claim stamp: a drive wedged in blocking
 /// sync work past 180s can be taken over, and the wedged
 /// guard's drop cannot clear the new owner's token.
