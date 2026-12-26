@@ -42686,16 +42686,20 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                     }
                 }
                 "bootstrap"
-                    if !aether_p2p::stun::invalid_stun_entries(&parse_host_port_list(&value))
-                        .is_empty() =>
+                    if parse_host_port_list(&value)
+                        .iter()
+                        .any(|e| !aether_p2p::nostr::is_valid_relay_url(e)) =>
                 {
-                    // slice8 R2: same surfacing for bootstrap.
+                    // Custom Nostr relays: validate as wss://
+                    // URLs (never the STUN host:port check).
                     extra.custom_bootstrap_nodes = value.to_string();
                     restart_needed = true;
                     invalid_shown = true;
                     if let Some(app) = weak.upgrade() {
-                        let invalid =
-                            aether_p2p::stun::invalid_stun_entries(&parse_host_port_list(&value));
+                        let invalid: Vec<String> = parse_host_port_list(&value)
+                            .into_iter()
+                            .filter(|e| !aether_p2p::nostr::is_valid_relay_url(e))
+                            .collect();
                         let en = format!(
                             "Invalid relay entr{} ignored: {} (use wss:// URL)",
                             if invalid.len() == 1 { "y" } else { "ies" },
@@ -42706,6 +42710,9 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                             invalid.join(", ")
                         );
                         app.set_status_text(SharedString::from(
+                            tr(&state_clone, &en, &bn).to_string(),
+                        ));
+                        app.set_settings_status(SharedString::from(
                             tr(&state_clone, &en, &bn).to_string(),
                         ));
                     }

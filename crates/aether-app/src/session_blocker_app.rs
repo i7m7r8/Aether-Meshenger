@@ -1208,7 +1208,7 @@ mod tests {
         let deposit = Some(Recorded::new(SessionBlocker::DepositPutFailed, at + 60_000));
         assert_eq!(
             suffix_observed(session, deposit, false, true, at + 180_000, false),
-            "DEPOSIT_PUT_FAILED — deposit not stored on DHT (2 min ago) \
+            "DEPOSIT_PUT_FAILED — deposit not stored on Nostr relays (2 min ago) \
  · HANDSHAKE_DIAL_FAILED (3 min ago)"
         );
         // Deposit in progress also outranks dial failure.
@@ -1218,7 +1218,7 @@ mod tests {
         ));
         assert_eq!(
             suffix_observed(session, deposit, false, true, at + 69_000, true),
-            "DEPOSIT_WAITING_RESPONSE — deposit DHT-তে আছে, উত্তরের অপেক্ষায় \
+            "DEPOSIT_WAITING_RESPONSE — deposit Nostr রিলেতে আছে, উত্তরের অপেক্ষায় \
  (৯ সেকেন্ড আগে) · HANDSHAKE_DIAL_FAILED (১ মিনিট আগে)"
         );
         // Dial failure recorded *after* the deposit stage
@@ -1398,7 +1398,7 @@ mod tests {
                 at + 9_000,
                 true
             ),
-            "DEPOSIT_WAITING_RESPONSE — deposit DHT-তে আছে, উত্তরের অপেক্ষায় (৯ সেকেন্ড আগে) · HANDSHAKE_DIAL_FAILED (৯ সেকেন্ড আগে)"
+            "DEPOSIT_WAITING_RESPONSE — deposit Nostr রিলেতে আছে, উত্তরের অপেক্ষায় (৯ সেকেন্ড আগে) · HANDSHAKE_DIAL_FAILED (৯ সেকেন্ড আগে)"
         );
         // Relay refusal carries exact counts, primary and
         // secondary, EN/BN digits.
@@ -1615,7 +1615,7 @@ mod tests {
         };
         assert_eq!(
             suffix_dht_off(false),
-            "DHT_OFF — DHT discovery is off in Settings (9s ago)"
+            "DHT_OFF — Nostr relay discovery is off in Settings (9s ago)"
         );
         assert_eq!(
             suffix_dht_off(true),
@@ -1739,7 +1739,7 @@ mod tests {
         // not a bare DEPOSIT_UNPUBLISHED.
         assert_eq!(
             suffix_dht(None, false, true, false),
-            "DHT_OFF — DHT discovery is off in Settings"
+            "DHT_OFF — Nostr relay discovery is off in Settings"
         );
         // DHT re-enabled since the record: stale DHT_OFF
         // must not keep blaming Settings.
@@ -1761,7 +1761,7 @@ mod tests {
                 true,
                 false
             ),
-            "DHT_OFF — DHT discovery is off in Settings"
+            "DHT_OFF — Nostr relay discovery is off in Settings"
         );
         // Stored copy + DHT now off: waiting still true.
         assert!(
@@ -1852,7 +1852,7 @@ mod tests {
                 at + 125_000,
                 false
             ),
-            "DEPOSIT_PUBLISHING — publishing deposit to DHT (2 min ago) \
+            "DEPOSIT_PUBLISHING — publishing deposit to Nostr relays (2 min ago) \
  · NO_CANDIDATE (2 min ago)"
         );
     }

@@ -131,11 +131,11 @@ impl PublishOutcome {
             }
             Self::NotOwner => "Only the owner can publish the public descriptor.".to_string(),
             Self::DhtOff if bn => {
-                "DHT আবিষ্কার বন্ধ, তাই পাবলিক বর্ণনা প্রকাশ হয়নি। সেটিংসে DHT চালু করুন; লিংক/QR যোগদান তবু চলবে।"
+                "Nostr relay আবিষ্কার বন্ধ, তাই পাবলিক বর্ণনা প্রকাশ হয়নি। সেটিংসে Nostr relay চালু করুন; লিংক/QR যোগদান তবু চলবে।"
                     .to_string()
             }
             Self::DhtOff => {
-                "DHT discovery is off, so the public descriptor was not published. Turn DHT on in Settings; link/QR joining still works."
+                "Nostr relay discovery is off, so the public descriptor was not published. Turn Nostr relay discovery on in Settings; link/QR joining still works."
                     .to_string()
             }
             Self::Hidden if bn => {
@@ -419,11 +419,11 @@ pub fn join_via_link(state: &AppState, link: &str) -> anyhow::Result<String> {
     }
     if !state.dht_enabled() {
         anyhow::bail!(
-            "DHT discovery is off, so this public channel cannot be looked up — turn DHT discovery on in Settings, or ask an admin to invite you directly."
+            "Nostr relay discovery is off, so this public channel cannot be looked up — turn Nostr relay discovery on in Settings, or ask an admin to invite you directly."
         );
     }
     let Some(dht) = rendezvous_app::dht_client(state) else {
-        anyhow::bail!("channel lookup unavailable — the DHT could not start");
+        anyhow::bail!("channel lookup unavailable — the Nostr relays could not be reached");
     };
     let store: aether_p2p::SharedDhtStore = Arc::new(dht);
     let now = now_millis();
@@ -437,10 +437,10 @@ pub fn join_via_link(state: &AppState, link: &str) -> anyhow::Result<String> {
     let descriptor = match fetched {
         DescriptorFetch::Found(descriptor) => *descriptor,
         DescriptorFetch::NotFound => anyhow::bail!(
-            "this channel was not found on the DHT — it may be private, its descriptor may have expired, or the owner has not published it yet. Ask an admin to invite you directly."
+            "this channel was not found on the Nostr relays — it may be private, its descriptor may have expired, or the owner has not published it yet. Ask an admin to invite you directly."
         ),
         DescriptorFetch::Invalid => anyhow::bail!(
-            "this channel's DHT descriptor failed verification and was rejected — ask an admin for a fresh link or a direct invite."
+            "this channel's relay descriptor failed verification and was rejected — ask an admin for a fresh link or a direct invite."
         ),
         DescriptorFetch::TimedOut => {
             anyhow::bail!("channel lookup timed out — check your connection and try again.")
@@ -558,9 +558,13 @@ mod tests {
         assert!(
             PublishOutcome::DhtOff
                 .line(false)
-                .contains("DHT discovery is off")
+                .contains("Nostr relay discovery is off")
         );
-        assert!(PublishOutcome::DhtOff.line(true).contains("DHT আবিষ্কার বন্ধ"));
+        assert!(
+            PublishOutcome::DhtOff
+                .line(true)
+                .contains("Nostr relay আবিষ্কার বন্ধ")
+        );
         assert!(
             PublishOutcome::Hidden
                 .line(false)

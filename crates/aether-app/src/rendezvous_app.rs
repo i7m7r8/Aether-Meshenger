@@ -50,7 +50,7 @@ use tracing::{info, warn};
 use zeroize::Zeroizing;
 
 use crate::battery_node::{MAX_ANNOUNCE_INTERVAL, NodeMode, NodeSchedule, jittered_interval};
-use crate::{AppState, hex_decode, hex_encode, now_millis};
+use crate::{AppState, hex_decode, hex_encode, now_millis, parse_host_port_list};
 
 /// Encrypted-store key for the own prekey-store snapshot (hex).
 const APP_STATE_PREKEY_STORE: &str = "prekey_store";
@@ -78,6 +78,21 @@ fn persist_published_username(state: &AppState, name: Option<&String>) {
 /// ready): callers leave the slot empty and retry next tick
 /// instead of caching a permanently isolated client.
 fn build_rendezvous_dht(state: &AppState) -> Result<RendezvousDht, String> {
+    // Custom Nostr relays govern ALL relay traffic
+    // (mailbox/inbox/deposits/username), not only endpoint
+    // discovery: >=1 valid custom relay replaces public
+    // defaults here too.
+    let custom_raw = state
+        .extra_settings
+        .lock()
+        .map_or_default(|extra| extra.custom_bootstrap_nodes.clone());
+    let custom: Vec<String> = parse_host_port_list(&custom_raw)
+        .into_iter()
+        .filter(|e| aether_p2p::nostr::is_valid_relay_url(e))
+        .collect();
+    if !custom.is_empty() {
+        return RendezvousDht::with_bootstrap(&custom).map_err(|e| e.to_string());
+    }
     let cached = state
         .store
         .get_app_state::<Vec<String>>(APP_STATE_DHT_BOOTSTRAP_CACHE)
@@ -1486,7 +1501,7 @@ pub async fn resolve_username(
 ) -> anyhow::Result<ResolvedUsername> {
     if !state.dht_enabled() {
         anyhow::bail!(
-            "DHT discovery is off, so a username alone cannot be looked up — ask them for their username link or QR code, or turn DHT discovery on in Settings."
+            "Nostr relay discovery is off, so a username alone cannot be looked up — ask them for their username link or QR code, or turn Nostr relay discovery on in Settings."
         );
     }
     let dht = {
