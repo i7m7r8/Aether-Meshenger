@@ -393,12 +393,12 @@ pub fn quorum(relay_count: usize) -> usize {
 /// the retry loop, with their own backoff).
 pub struct NostrPool {
     relays: Vec<String>,
-    conns: Mutex<HashMap<String, Arc<RelayConn>>>,
-    health: Mutex<HashMap<String, Arc<RelayHealth>>>,
+    conns: Arc<Mutex<HashMap<String, Arc<RelayConn>>>>,
+    health: Arc<Mutex<HashMap<String, Arc<RelayHealth>>>>,
     /// Per-relay connect gates: concurrent publish/query/
     /// warm calls used to each open their own socket to the
     /// same relay and orphan all but the last.
-    connect_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    connect_gates: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     sub_counter: AtomicU64,
 }
 
@@ -417,9 +417,9 @@ impl NostrPool {
         install_crypto_provider();
         Self {
             relays: sanitize_relays(relays),
-            conns: Mutex::new(HashMap::new()),
-            health: Mutex::new(HashMap::new()),
-            connect_gates: Mutex::new(HashMap::new()),
+            conns: Arc::new(Mutex::new(HashMap::new())),
+            health: Arc::new(Mutex::new(HashMap::new())),
+            connect_gates: Arc::new(Mutex::new(HashMap::new())),
             sub_counter: AtomicU64::new(0),
         }
     }
@@ -471,8 +471,33 @@ impl NostrPool {
     /// Connect (or reuse) one relay, bounded by `deadline`:
     /// the caller's total budget includes connect time, so a
     /// 5 s query can no longer take 8 s connect + 5 s query.
-    #[expect(clippy::too_many_lines)] // one cohesive connect + reader/writer spawn flow; splitting hurts locality
     async fn conn(&self, url: &str, deadline: tokio::time::Instant) -> Option<Arc<RelayConn>> {
+        if let Some(conn) = self.live_conn(url) {
+            return Some(conn);
+        }
+        // Spawned single-flight connect: handshake runs in
+        // its own task with a full CONNECT_TIMEOUT, never
+        // inherited from (or cancelled by) a short-deadline
+        // caller. Early-exit/deadline dropping a waiter
+        // must not abort a slow relay's handshake round
+        // after round (cold-connect starvation).
+        let (tx, rx) = oneshot::channel();
+        let pool = NostrPool {
+            relays: self.relays.clone(),
+            conns: Arc::clone(&self.conns),
+            health: Arc::clone(&self.health),
+            connect_gates: Arc::clone(&self.connect_gates),
+            sub_counter: AtomicU64::new(0),
+        };
+        let url_owned = url.to_owned();
+        tokio::spawn(async move {
+            let _ = tx.send(pool.conn_inner(&url_owned).await);
+        });
+        tokio::time::timeout_at(deadline, rx).await.ok()?.ok()?
+    }
+
+    #[expect(clippy::too_many_lines)] // cohesive connect + reader/writer spawn
+    async fn conn_inner(&self, url: &str) -> Option<Arc<RelayConn>> {
         if let Some(conn) = self.live_conn(url) {
             return Some(conn);
         }
@@ -480,23 +505,15 @@ impl NostrPool {
             let mut gates = self.connect_gates.lock().expect("connect gates mutex");
             Arc::clone(gates.entry(url.to_owned()).or_default())
         };
-        // Bounded: a queue of pollers behind one wedged
-        // connect must not chain past each caller's budget.
-        let Ok(_guard) = tokio::time::timeout_at(deadline, gate.lock()).await else {
-            return None;
-        };
+        let _guard = gate.lock().await;
         if let Some(conn) = self.live_conn(url) {
             return Some(conn);
         }
         let health = self.health_for(url);
         let uri: http::Uri = url.parse().ok()?;
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
         let builder = tokio_websockets::ClientBuilder::from_uri(uri);
         let connect = builder.connect();
-        let budget = CONNECT_TIMEOUT.min(remaining);
+        let budget = CONNECT_TIMEOUT;
         let Ok(Ok((ws, _response))) = tokio::time::timeout(budget, connect).await else {
             health.failures.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -554,7 +571,7 @@ impl NostrPool {
             if writer_health.conn_gen.load(Ordering::Relaxed) == generation {
                 writer_health.connected.store(false, Ordering::Relaxed);
             }
-            let _ = write.close().await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), write.close()).await;
         });
         let reader_health = Arc::clone(&health);
         tokio::spawn(async move {

@@ -4997,7 +4997,7 @@ mod tests {
             assert_eq!(unique.len(), window.len(), "window {window:?}");
             for node in window {
                 assert!(
-                    crate::nostr::is_valid_relay_url(node),
+                    crate::nostr::is_valid_relay_url(&node),
                     "bootstrap node {node} is not a valid relay URL"
                 );
             }
