@@ -4997,8 +4997,8 @@ mod tests {
             assert_eq!(unique.len(), window.len(), "window {window:?}");
             for node in window {
                 assert!(
-                    node.parse::<std::net::SocketAddrV4>().is_ok(),
-                    "bootstrap node {node} is not a resolved IPv4 router address"
+                    crate::nostr::is_valid_relay_url(node),
+                    "bootstrap node {node} is not a valid relay URL"
                 );
             }
         }

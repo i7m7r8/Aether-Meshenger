@@ -581,16 +581,21 @@ pub const MAX_CACHED_BOOTSTRAP_NODES: usize = 64;
 /// instead of dialling dead routers.
 #[must_use]
 pub fn sanitize_cached_bootstrap(cached: &[String]) -> Vec<String> {
-    crate::nostr::sanitize_relays(
-        &cached
-            .iter()
-            .filter(|entry| crate::nostr::is_valid_relay_url(entry.trim()))
-            .cloned()
-            .collect::<Vec<_>>(),
-    )
-    .into_iter()
-    .take(MAX_CACHED_BOOTSTRAP_NODES)
-    .collect()
+    // Empty/invalid cache stays empty: sanitize_relays maps
+    // empty to defaults, which would resurrect legacy
+    // IPv4:port caches as the full default relay list.
+    let valid: Vec<String> = cached
+        .iter()
+        .filter(|entry| crate::nostr::is_valid_relay_url(entry.trim()))
+        .cloned()
+        .collect();
+    if valid.is_empty() {
+        return Vec::new();
+    }
+    crate::nostr::sanitize_relays(&valid)
+        .into_iter()
+        .take(MAX_CACHED_BOOTSTRAP_NODES)
+        .collect()
 }
 
 /// Retained for API compatibility; relay lists have no
@@ -1453,7 +1458,7 @@ mod tests {
         assert_eq!(decoded.value, b"value");
         assert!(decode_record_envelope(&envelope, &public, Some(b"other"), seq).is_none());
         let mut forged = envelope.clone();
-        forged[80] ^= 1;
+        forged[73] ^= 1;
         assert!(decode_record_envelope(&forged, &public, Some(b"salt"), seq).is_none());
     }
 

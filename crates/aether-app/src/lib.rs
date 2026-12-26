@@ -29866,6 +29866,20 @@ async fn node_task(
     let mut rx_open = true;
     let mut housekeeping =
         tokio::spawn(housekeeping_task(state.clone(), node.clone(), weak.clone()));
+    // First-contact tick on its own loop: it used to ride
+    // poll_call inside housekeeping, so one wedged
+    // housekeeping await (relay/call tick) starved inbox
+    // poll + deposit creation indefinitely. tick() is
+    // throttled/coalesced inside, so a 2s cadence is cheap.
+    {
+        let state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                first_contact_app::tick(&state);
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        });
+    }
     loop {
         // Drain pending send requests first, each in its own
         // task: sends/handshakes/lookups/deposits run in
@@ -38463,14 +38477,14 @@ fn end_call_locally(state: &Arc<AppState>) {
     // run concurrent ends (second worker could end the
     // promoted waiting call).
     static END_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if END_IN_FLIGHT.swap(true, Ordering::SeqCst) {
-        return;
-    }
     struct EndGuard;
     impl Drop for EndGuard {
         fn drop(&mut self) {
             END_IN_FLIGHT.store(false, Ordering::SeqCst);
         }
+    }
+    if END_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
     }
     let _end_guard = EndGuard;
     let target_generation = state.call_transport_generation.load(Ordering::SeqCst);
@@ -38794,7 +38808,6 @@ fn slice12_group_call_id(group: &group_call_app::GroupCallUiState) -> String {
     )
 }
 
-#[expect(clippy::too_many_lines)] // cohesive platform-event dispatch
 fn slice12_sync_call_platform(app: &AppWindow, state: &Arc<AppState>) {
     use crate::android::CallPlatformEvent;
     for event in crate::android::take_call_platform_events() {
@@ -40929,7 +40942,7 @@ fn start_call_with_kind(
                 // the media tap): media can flow the moment
                 // ICE proves it cannot connect (hard CGNAT).
                 relay_forward_app::arm_call_relay(state, &peer_id);
-                let dial_current = state.call.lock().ok().is_some_and(|guard| {
+                let dial_current = state.call.lock().is_ok_and(|guard| {
                     guard
                         .as_ref()
                         .is_some_and(|stored| stored.id == call.id && stored.is_live())

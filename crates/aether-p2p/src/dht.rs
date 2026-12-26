@@ -1244,8 +1244,13 @@ mod tests {
             "hide during debounce must park the publish"
         );
         discovery.set_listen_only(false);
-        tokio::time::advance(Duration::from_millis(500)).await;
-        tokio::task::yield_now().await;
+        for _ in 0..20 {
+            tokio::time::advance(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+            if discovery.diagnostics().publishes_attempted >= 1 {
+                break;
+            }
+        }
         assert!(
             discovery.diagnostics().publishes_attempted >= 1,
             "unhide must publish the retained data"

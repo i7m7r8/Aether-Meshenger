@@ -2121,11 +2121,21 @@ fn start_round(state: &Arc<AppState>, priority: RoundPriority) {
     let now = now_millis();
     if request_round_start(fc, fc.round_running.swap(true, Ordering::SeqCst), priority)
         == RoundStart::CoalesceUrgent
+        && !round_stale(fc.round_started_millis.load(Ordering::SeqCst), now)
     {
-        if round_stale(fc.round_started_millis.load(Ordering::SeqCst), now) {
-            warn!("first-contact round stale >180s; not taking over concurrently, rerun flagged");
-        }
         return;
+    }
+    if fc.round_running.load(Ordering::SeqCst)
+        && round_stale(fc.round_started_millis.load(Ordering::SeqCst), now)
+    {
+        // A round wedged past every phase bound (blocking
+        // sync work inside an async phase defeats the
+        // timeouts) must not suppress inbox poll/deposits
+        // for the life of the process: device regression
+        // inbox_poll never + sender_create=0. Take over;
+        // the generation guard stops the wedged round
+        // clearing the new round's flag when it unwinds.
+        warn!("first-contact round stale >180s; taking over");
     }
     let generation = fc.round_generation.fetch_add(1, Ordering::SeqCst) + 1;
     fc.round_started_millis.store(now, Ordering::SeqCst);
