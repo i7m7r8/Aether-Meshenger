@@ -677,7 +677,7 @@ fn select_record(candidates: &[(String, DhtRecord)]) -> Option<DhtRecord> {
 }
 
 /// Whether an IPv6 candidate is dialable: global unicast
-/// (2000::/3, excluding documentation/6to4), non-zero port.
+/// (`2000::/3`, excluding documentation/`6to4`), non-zero port.
 #[must_use]
 pub fn is_dialable_peer6(addr: SocketAddrV6) -> bool {
     let seg = addr.ip().segments();
@@ -753,6 +753,11 @@ impl RendezvousDht {
     }
 
     /// Relay URLs to persist for a later launch.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "facade API: callers await this; kept async for API compatibility"
+    )]
     pub async fn to_bootstrap(&self) -> Vec<String> {
         self.relays.clone()
     }
@@ -760,6 +765,11 @@ impl RendezvousDht {
     /// Whether at least one relay connection is live,
     /// bounded by `timeout` (a query would connect lazily;
     /// this only reports measured state).
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "facade API: callers await this; kept async for API compatibility"
+    )]
     pub async fn bootstrapped(&self, _timeout: Duration) -> bool {
         self.pool.health().iter().any(|relay| relay.connected)
     }
@@ -771,6 +781,11 @@ impl RendezvousDht {
     }
 
     /// Relay-pool snapshot for the constellation UI.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "facade API: callers await this; kept async for API compatibility"
+    )]
     pub async fn routing_snapshot(&self, _timeout: Duration) -> DhtRoutingSnapshot {
         let health = self.pool.health();
         let connected = health.iter().filter(|relay| relay.connected).count();
@@ -922,6 +937,11 @@ impl RendezvousDht {
 
     /// Whether IPv6 candidates can be announced (a global
     /// local IPv6 address exists).
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "facade API: callers await this; kept async for API compatibility"
+    )]
     pub async fn ipv6_dht_available(&self) -> bool {
         !crate::discovery::local_ipv6_addrs().is_empty()
     }
@@ -1017,6 +1037,10 @@ impl RendezvousDht {
     /// serving the short-lived answer cache with
     /// stale-while-revalidate (semantics unchanged from
     /// the DHT path).
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal cache mutex is poisoned.
     pub async fn lookup_peers(&self, infohash: [u8; 20], timeout: Duration) -> RendezvousLookup {
         let cached = {
             let cache = self.lookup_cache.lock().expect("lookup cache mutex");
@@ -1099,6 +1123,10 @@ impl RendezvousDht {
     }
 
     /// Drop a cached lookup answer.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lookup cache mutex is poisoned.
     pub fn invalidate_lookup(&self, infohash: &[u8; 20]) {
         self.lookup_cache
             .lock()
@@ -1107,6 +1135,10 @@ impl RendezvousDht {
     }
 
     /// Drop several cached lookup answers.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the lookup cache mutex is poisoned.
     pub fn invalidate_lookups(&self, infohashes: &[[u8; 20]]) {
         let mut cache = self.lookup_cache.lock().expect("lookup cache mutex");
         for infohash in infohashes {
@@ -1201,6 +1233,7 @@ impl RendezvousDht {
         seq: i64,
         cas: Option<i64>,
     ) -> crate::Result<RecordReceipt> {
+        use ed25519_dalek::Signer as _;
         if value.is_empty() || value.len() > MAX_RECORD_VALUE_BYTES {
             return Err(crate::P2pError::Frame(format!(
                 "record value is {} bytes, must be 1..={MAX_RECORD_VALUE_BYTES}",
@@ -1240,7 +1273,6 @@ impl RendezvousDht {
                 _ => {}
             }
         }
-        use ed25519_dalek::Signer as _;
         let signature = signing.sign(&record_signable(&public_key, salt, seq, value));
         let mut envelope = vec![1u8];
         envelope.extend_from_slice(&seq.to_be_bytes());
@@ -1261,17 +1293,17 @@ impl RendezvousDht {
             crate::nostr::now_secs() + RECORD_EXPIRY_SECS,
         );
         let stored_at = self.pool.publish(&event).await;
-        if cas.is_some() && stored_at > 0 {
-            if let RecordLookup::Found(current) = self
+        if cas.is_some()
+            && stored_at > 0
+            && let RecordLookup::Found(current) = self
                 .lookup_record(&public_key, salt, Duration::from_secs(5))
                 .await
-                && current.seq >= seq
-                && current.value != value
-            {
-                return Err(crate::P2pError::Transport(
-                    "record CAS conflict (re-probe before retry): racing writer landed".into(),
-                ));
-            }
+            && current.seq >= seq
+            && current.value != value
+        {
+            return Err(crate::P2pError::Transport(
+                "record CAS conflict (re-probe before retry): racing writer landed".into(),
+            ));
         }
         let target_hash = blake3::hash(topic.as_bytes());
         let mut target = [0u8; 20];
@@ -1391,11 +1423,11 @@ mod tests {
 
     #[test]
     fn record_envelope_round_trip_and_forgery_rejected() {
+        use ed25519_dalek::Signer as _;
         let seed = [3u8; 32];
         let signing = ed25519_dalek::SigningKey::from_bytes(&seed);
         let public = signing.verifying_key().to_bytes();
         let seq = now_millis_i64();
-        use ed25519_dalek::Signer as _;
         let signature = signing.sign(&record_signable(&public, Some(b"salt"), seq, b"value"));
         let mut envelope = vec![1u8];
         envelope.extend_from_slice(&seq.to_be_bytes());
@@ -1450,7 +1482,10 @@ mod tests {
 
     #[test]
     fn legacy_bootstrap_cache_refused() {
-        assert!(sanitize_cached_bootstrap(&["1.2.3.4:6881".into()]).is_empty());
+        assert_eq!(
+            sanitize_cached_bootstrap(&["1.2.3.4:6881".into()]),
+            [] as [std::string::String; 0]
+        );
         assert_eq!(
             sanitize_cached_bootstrap(&["wss://relay.example.com".into()]),
             vec!["wss://relay.example.com".to_owned()]

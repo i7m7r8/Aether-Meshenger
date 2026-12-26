@@ -46978,7 +46978,7 @@ mod tests {
             "default status must mention relays, got {status:?}"
         );
         assert!(
-            status.contains("no server"),
+            status.contains("no Aether server"),
             "default status must still say no server, got {status:?}"
         );
         match node.dht_status() {
@@ -47021,7 +47021,7 @@ mod tests {
             "a Local-mode node must carry no relay URL"
         );
         assert!(
-            status.contains("no server"),
+            status.contains("no Aether server"),
             "local status must say no server, got {status:?}"
         );
         runtime.block_on(async {

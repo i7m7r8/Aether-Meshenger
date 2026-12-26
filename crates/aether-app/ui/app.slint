@@ -569,10 +569,10 @@ struct RelayHelperItem {
     helper: bool,
 }
 
-// Constellation plot/list row: a real bootstrap router,
-// routing node or online contact measured by Rust.
-// x/y are schematic plot fractions (ring = class/XOR
-// distance), never geographic.
+// Constellation plot/list row: a real configured Nostr
+// relay (kind "relay", measured pool health) or an online
+// contact, measured by Rust. x/y are schematic plot
+// fractions (ring = relay health class), never geographic.
 struct ConstellationNodeItem {
     label: string,
     detail: string,
@@ -1475,8 +1475,7 @@ export component AppWindow inherits Window {
     in-out property <bool> constellation-visible: false;
     in-out property <string> constellation-summary: "";
     in-out property <[ConstellationNodeItem]> constellation-nodes: [];
-    in-out property <string> constellation-dht-summary: "";
-    in-out property <string> constellation-bootstrap-summary: "";
+    in-out property <string> constellation-relays-summary: "";
     in-out property <string> constellation-contacts-summary: "";
     // Collaborative canvas / shared whiteboard overlay:
     // strokes + status from Rust, live preview path while
@@ -14926,9 +14925,11 @@ export component AppWindow inherits Window {
         }
         }
     }
-    // Network status (Signal-clean): real public-DHT state,
-    // DHT mailbox and peer-relay counts only. No map, no
-    // rings, no explanatory dump text.
+    // Network status (Signal-clean): real public Nostr
+    // relay health, mailbox/storage lines and peer-relay
+    // counts only. Health rows size to their wrapped text
+    // (min-height, never a fixed height) so long lines
+    // cannot overlap or clip the row below.
     if constellation-visible: Rectangle {
         width: root.width; height: root.height;
         background: col-window;
@@ -14960,12 +14961,12 @@ export component AppWindow inherits Window {
                         padding-left: 16px; padding-right: 16px;
                         padding-top: 6px; padding-bottom: 6px;
                         HorizontalLayout {
-                            height: 56px; spacing: 12px; cross-axis-alignment: center;
+                            min-height: 56px; spacing: 12px; cross-axis-alignment: center;
                             Rectangle {
                                 width: 10px; height: 10px; border-radius: 5px;
                                 background: node-state == "ready" ? col-teal : node-state == "searching" ? col-amber : col-muted;
                             }
-                            Text { text: S.public-dht; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
+                            Text { text: S.public-dht; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; min-width: 0px; }
                             Text {
                                 text: node-state == "ready" ? S.call-connected : node-state == "searching" ? S.call-connecting : S.offline;
                                 font-size: 14px * Theme.font-scale; color: col-text2; vertical-alignment: center;
@@ -14973,41 +14974,47 @@ export component AppWindow inherits Window {
                         }
                         if dht-storage-health != "": Rectangle { height: 1px; background: col-hairline; }
                         if dht-storage-health != "": Rectangle {
-                            height: 48px;
-                            Text {
-                                width: parent.width; height: parent.height;
-                                text: dht-storage-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap;
-                                vertical-alignment: center;
-                                accessible-role: text; accessible-label: dht-storage-health;
+                            min-height: 48px;
+                            VerticalLayout {
+                                padding-top: 12px; padding-bottom: 12px;
+                                alignment: center;
+                                Text {
+                                    text: dht-storage-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap;
+                                    accessible-role: text; accessible-label: dht-storage-health;
+                                }
                             }
                         }
                         // slice11: story DHT + QUIC health
                         // summaries were set but never shown.
                         if story-dht-health != "": Rectangle { height: 1px; background: col-hairline; }
                         if story-dht-health != "": Rectangle {
-                            height: 48px;
-                            Text {
-                                width: parent.width; height: parent.height;
-                                text: story-dht-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap;
-                                vertical-alignment: center;
-                                accessible-role: text; accessible-label: story-dht-health;
+                            min-height: 48px;
+                            VerticalLayout {
+                                padding-top: 12px; padding-bottom: 12px;
+                                alignment: center;
+                                Text {
+                                    text: story-dht-health; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap;
+                                    accessible-role: text; accessible-label: story-dht-health;
+                                }
                             }
                         }
                         if quic-diagnostics-summary != "": Rectangle { height: 1px; background: col-hairline; }
                         if quic-diagnostics-summary != "": Rectangle {
-                            height: 48px;
-                            Text {
-                                width: parent.width; height: parent.height;
-                                text: quic-diagnostics-summary; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap;
-                                vertical-alignment: center;
-                                accessible-role: text; accessible-label: quic-diagnostics-summary;
+                            min-height: 48px;
+                            VerticalLayout {
+                                padding-top: 12px; padding-bottom: 12px;
+                                alignment: center;
+                                Text {
+                                    text: quic-diagnostics-summary; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap;
+                                    accessible-role: text; accessible-label: quic-diagnostics-summary;
+                                }
                             }
                         }
                         Rectangle { height: 1px; background: col-hairline; }
                         HorizontalLayout {
-                            height: 56px; spacing: 12px; cross-axis-alignment: center;
-                            Text { text: S.peer-relay; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; }
-                            Text { text: relay-summary; font-size: 14px * Theme.font-scale; color: col-text2; vertical-alignment: center; }
+                            min-height: 56px; spacing: 12px; cross-axis-alignment: center;
+                            Text { text: S.peer-relay; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; wrap: word-wrap; horizontal-stretch: 1; min-width: 0px; }
+                            Text { text: relay-summary; font-size: 14px * Theme.font-scale; color: col-text2; vertical-alignment: center; wrap: word-wrap; }
                         }
                     }
                 }
@@ -15015,12 +15022,12 @@ export component AppWindow inherits Window {
                 Rectangle {
                     height: 300px; border-radius: 16px; background: col-surface;
                     accessible-role: image;
-                    accessible-label: S.constellation + ". " + constellation-dht-summary + ". " + constellation-bootstrap-summary + ". " + constellation-contacts-summary;
+                    accessible-label: S.constellation + ". " + constellation-relays-summary + ". " + constellation-contacts-summary;
                     Rectangle { x: (parent.width - 264px) / 2; y: 18px; width: 264px; height: 264px; border-radius: 132px; background: transparent; border-width: 1px; border-color: col-muted; }
                     Rectangle { x: (parent.width - 176px) / 2; y: 62px; width: 176px; height: 176px; border-radius: 88px; background: transparent; border-width: 1px; border-color: col-muted; }
                     Rectangle { x: (parent.width - 96px) / 2; y: 102px; width: 96px; height: 96px; border-radius: 48px; background: transparent; border-width: 1px; border-color: col-muted; }
                     for node in constellation-nodes: Rectangle {
-                        width: node.kind == "contact" ? 34px : node.kind == "bootstrap" ? 18px : 14px;
+                        width: node.kind == "contact" ? 34px : 18px;
                         height: self.width;
                         x: parent.width * node.x - self.width / 2;
                         y: parent.height * node.y - self.height / 2;
@@ -15035,12 +15042,11 @@ export component AppWindow inherits Window {
                         Text { text: S.me; font-size: 13px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; }
                     }
                 }
-                Text { text: constellation-dht-summary; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
-                Text { text: constellation-bootstrap-summary; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; }
+                Text { text: constellation-relays-summary; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
                 Text { text: constellation-contacts-summary; font-size: 14px * Theme.font-scale; color: col-text; wrap: word-wrap; }
                 Text { text: S.constellation-note; font-size: 13px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                 for node in constellation-nodes: Rectangle {
-                    height: 56px; border-radius: 12px; background: col-surface;
+                    min-height: 56px; border-radius: 12px; background: col-surface;
                     accessible-role: text;
                     accessible-label: node.label + ". " + node.detail;
                     HorizontalLayout {
@@ -15051,14 +15057,14 @@ export component AppWindow inherits Window {
                             Text { text: node.initial; font-size: 13px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; }
                         }
                         VerticalLayout {
-                            alignment: center; spacing: 2px;
-                            Text { text: node.label; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; overflow: elide; }
-                            Text { text: node.detail; font-size: 12px * Theme.font-scale; color: col-text2; overflow: elide; }
+                            alignment: center; spacing: 2px; horizontal-stretch: 1; min-width: 0px;
+                            Text { text: node.label; font-size: 14px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                            Text { text: node.detail; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         }
                     }
                 }
                 for helper in relay-helpers: Rectangle {
-                    height: 64px; border-radius: 12px; background: col-surface;
+                    min-height: 64px; border-radius: 12px; background: col-surface;
                     accessible-role: text;
                     accessible-label: helper.name + ". " + helper.role + ". " + helper.detail;
                     HorizontalLayout {
@@ -15074,10 +15080,10 @@ export component AppWindow inherits Window {
                             }
                         }
                         VerticalLayout {
-                            alignment: center; spacing: 2px;
-                            Text { text: helper.name; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; overflow: elide; }
-                            Text { text: helper.role; font-size: 13px * Theme.font-scale; font-weight: helper.helper ? 600 : 400; color: helper.helper ? col-accent : col-text2; overflow: elide; }
-                            Text { text: helper.detail; font-size: 12px * Theme.font-scale; color: col-text2; overflow: elide; }
+                            alignment: center; spacing: 2px; horizontal-stretch: 1; min-width: 0px;
+                            Text { text: helper.name; font-size: 15px * Theme.font-scale; font-weight: 600; color: col-text; wrap: word-wrap; }
+                            Text { text: helper.role; font-size: 13px * Theme.font-scale; font-weight: helper.helper ? 600 : 400; color: helper.helper ? col-accent : col-text2; wrap: word-wrap; }
+                            Text { text: helper.detail; font-size: 12px * Theme.font-scale; color: col-text2; wrap: word-wrap; }
                         }
                     }
                 }

@@ -41,8 +41,13 @@ use k256::schnorr::signature::{Signer as _, Verifier as _};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
-/// Default public relays: diverse operators, free read/write,
-/// checked Oct/Nov 2026 relay lists. Users can replace the
+/// Default public relays: diverse operators, free read/write.
+/// Probed 2026-12-26 with a real kind-1078/1081 event
+/// (8.3 KiB envelope, `t` tag, +8d expiration): every relay
+/// below answered OK + EOSE and served the event back, except
+/// damus (intermittent WS 503, then OK) and offchain (OK but
+/// sometimes served 0 events). `nostr.oxtr.dev` was dropped:
+/// OK false "blocked" in 4/4 probes. Users can replace the
 /// whole list in Settings (empty = these defaults).
 pub const DEFAULT_NOSTR_RELAYS: [&str; 8] = [
     "wss://relay.damus.io",
@@ -52,7 +57,7 @@ pub const DEFAULT_NOSTR_RELAYS: [&str; 8] = [
     "wss://relay.nostr.net",
     "wss://nostr.mom",
     "wss://offchain.pub",
-    "wss://nostr.oxtr.dev",
+    "wss://nostr.sathoarder.com",
 ];
 
 /// Event kind: mutable record (identity/deposit/mailbox chunk).
@@ -65,12 +70,29 @@ pub const KIND_IMMUTABLE: u64 = 1080;
 pub const KIND_ENDPOINT: u64 = 1081;
 
 /// Healthy publish threshold: OKs from at least this many
-/// relays (same number the DHT path used for storing nodes,
-/// so caller degraded/healthy logic is unchanged).
-pub const HEALTHY_RELAY_OKS: u32 = 5;
+/// relays. 4 of 8, not 5: probed 2026-12-26, a realistic
+/// run loses 1-2 relays (503, blocked, slow), so 5 left a
+/// margin of one and publish "never healthy" on device.
+/// Invariant with `quorum`: healthy + quorum > relay count,
+/// so a healthy publish and a quorum query always overlap
+/// on at least one relay.
+pub const HEALTHY_RELAY_OKS: u32 = 4;
 
-const PUBLISH_TIMEOUT: Duration = Duration::from_secs(8);
+/// Total publish budget across connect + OK wait. Attempts
+/// run in parallel and publish returns as soon as the
+/// healthy threshold is met, so this only bounds the tail
+/// when relays hang (previously connect 8 s + OK 8 s
+/// sequential per relay, and `join_all` waited for the
+/// slowest of 8 even after enough OKs had arrived).
+const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Writer ping cadence; reader treats 3 missed pongs
+/// (`READ_IDLE_TIMEOUT`) as a dead/half-open connection.
+/// Without this a NAT-dropped socket stayed "connected"
+/// forever and every publish/query burned its full timeout
+/// into the void instead of reconnecting.
+const PING_INTERVAL: Duration = Duration::from_secs(25);
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(75);
 const MAX_EVENT_CONTENT_BYTES: usize = 64 * 1024;
 
 static CRYPTO_PROVIDER: Once = Once::new();
@@ -215,10 +237,11 @@ pub fn verify_event(event: &serde_json::Value, kind: u64, topic: &str) -> Option
         if parts.len() >= 2 && parts[0].as_str() == Some("t") {
             topic_ok |= parts[1].as_str() == Some(topic);
         }
-        if parts.len() >= 2 && parts[0].as_str() == Some("expiration") {
-            if let Some(exp) = parts[1].as_str().and_then(|s| s.parse::<u64>().ok()) {
-                expired = exp <= now_secs();
-            }
+        if parts.len() >= 2
+            && parts[0].as_str() == Some("expiration")
+            && let Some(exp) = parts[1].as_str().and_then(|s| s.parse::<u64>().ok())
+        {
+            expired = exp <= now_secs();
         }
     }
     if !topic_ok || expired {
@@ -232,7 +255,7 @@ pub fn verify_event(event: &serde_json::Value, kind: u64, topic: &str) -> Option
     let pubkey_bytes: [u8; 32] = hex_decode(pubkey)?.try_into().ok()?;
     let sig_bytes: [u8; 64] = hex_decode(event.get("sig")?.as_str()?)?.try_into().ok()?;
     let verifying = k256::schnorr::VerifyingKey::from_bytes(&pubkey_bytes.into()).ok()?;
-    let signature = k256::schnorr::Signature::from_bytes(&sig_bytes.into()).ok()?;
+    let signature = k256::schnorr::Signature::from_bytes(&sig_bytes).ok()?;
     verifying.verify(&id_bytes, &signature).ok()?;
     base64::engine::general_purpose::STANDARD
         .decode(content)
@@ -285,6 +308,9 @@ pub fn sanitize_relays(list: &[String]) -> Vec<String> {
     out
 }
 
+/// Subscriptions registered by in-flight query attempts.
+type PendingSubs = Arc<Mutex<Vec<(Arc<RelayConn>, String)>>>;
+
 enum RelayMsg {
     Event(serde_json::Value),
     Eose,
@@ -294,6 +320,10 @@ enum RelayMsg {
 #[derive(Default)]
 struct RelayHealth {
     connected: AtomicBool,
+    /// Generation of the current connection; a replaced
+    /// conn's reader/writer must not clear `connected`
+    /// for its successor when it finally exits.
+    conn_gen: AtomicU64,
     ok_count: AtomicU64,
     eose_count: AtomicU64,
     failures: AtomicU64,
@@ -304,7 +334,9 @@ struct RelayConn {
     tx: mpsc::Sender<String>,
     subs: Arc<Mutex<HashMap<String, mpsc::Sender<RelayMsg>>>>,
     oks: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
-    health: Arc<RelayHealth>,
+    /// False once reader or writer exits; `conn` never
+    /// hands out a conn whose tasks are gone.
+    alive: Arc<AtomicBool>,
 }
 
 /// Health snapshot for one relay (constellation/status UI).
@@ -344,10 +376,14 @@ impl QueryOutcome {
     }
 }
 
-/// EOSE quorum for claiming absence.
+/// EOSE quorum for claiming absence: strict majority.
+/// 5 of 8 (was 6): with 1-2 relays realistically down or
+/// slow, 6 made absence almost never claimable (device:
+/// `inbox_poll` `timed_out`=22 vs `not_found`=2). Majority keeps
+/// the overlap invariant with `HEALTHY_RELAY_OKS`.
 #[must_use]
 pub fn quorum(relay_count: usize) -> usize {
-    relay_count.min(3.max((relay_count * 2).div_ceil(3)))
+    relay_count / 2 + usize::from(relay_count > 0)
 }
 
 /// Persistent multi-relay WSS pool with subscription
@@ -359,6 +395,10 @@ pub struct NostrPool {
     relays: Vec<String>,
     conns: Mutex<HashMap<String, Arc<RelayConn>>>,
     health: Mutex<HashMap<String, Arc<RelayHealth>>>,
+    /// Per-relay connect gates: concurrent publish/query/
+    /// warm calls used to each open their own socket to the
+    /// same relay and orphan all but the last.
+    connect_gates: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     sub_counter: AtomicU64,
 }
 
@@ -379,6 +419,7 @@ impl NostrPool {
             relays: sanitize_relays(relays),
             conns: Mutex::new(HashMap::new()),
             health: Mutex::new(HashMap::new()),
+            connect_gates: Mutex::new(HashMap::new()),
             sub_counter: AtomicU64::new(0),
         }
     }
@@ -419,25 +460,42 @@ impl NostrPool {
             .collect()
     }
 
-    async fn conn(&self, url: &str) -> Option<Arc<RelayConn>> {
-        {
-            let conns = self.conns.lock().expect("conns mutex");
-            if let Some(conn) = conns.get(url)
-                && conn.health.connected.load(Ordering::Relaxed)
-            {
-                return Some(Arc::clone(conn));
-            }
+    fn live_conn(&self, url: &str) -> Option<Arc<RelayConn>> {
+        let conns = self.conns.lock().expect("conns mutex");
+        conns
+            .get(url)
+            .filter(|conn| conn.alive.load(Ordering::Relaxed))
+            .cloned()
+    }
+
+    /// Connect (or reuse) one relay, bounded by `deadline`:
+    /// the caller's total budget includes connect time, so a
+    /// 5 s query can no longer take 8 s connect + 5 s query.
+    #[expect(clippy::too_many_lines)] // one cohesive connect + reader/writer spawn flow; splitting hurts locality
+    async fn conn(&self, url: &str, deadline: tokio::time::Instant) -> Option<Arc<RelayConn>> {
+        if let Some(conn) = self.live_conn(url) {
+            return Some(conn);
+        }
+        let gate = {
+            let mut gates = self.connect_gates.lock().expect("connect gates mutex");
+            Arc::clone(gates.entry(url.to_owned()).or_default())
+        };
+        let _guard = gate.lock().await;
+        if let Some(conn) = self.live_conn(url) {
+            return Some(conn);
         }
         let health = self.health_for(url);
         let uri: http::Uri = url.parse().ok()?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
         let builder = tokio_websockets::ClientBuilder::from_uri(uri);
         let connect = builder.connect();
-        let (ws, _response) = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
-            Ok(Ok(pair)) => pair,
-            _ => {
-                health.failures.fetch_add(1, Ordering::Relaxed);
-                return None;
-            }
+        let budget = CONNECT_TIMEOUT.min(remaining);
+        let Ok(Ok((ws, _response))) = tokio::time::timeout(budget, connect).await else {
+            health.failures.fetch_add(1, Ordering::Relaxed);
+            return None;
         };
         let (mut write, mut read) = ws.split();
         let (tx, mut rx) = mpsc::channel::<String>(256);
@@ -445,28 +503,59 @@ impl NostrPool {
             Arc::new(Mutex::new(HashMap::new()));
         let oks: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
+        let generation = health.conn_gen.fetch_add(1, Ordering::Relaxed) + 1;
         health.connected.store(true, Ordering::Relaxed);
         let conn = Arc::new(RelayConn {
             tx,
             subs: Arc::clone(&subs),
             oks: Arc::clone(&oks),
-            health: Arc::clone(&health),
+            alive: Arc::clone(&alive),
         });
+        let writer_alive = Arc::clone(&alive);
+        let writer_health = Arc::clone(&health);
         tokio::spawn(async move {
-            while let Some(text) = rx.recv().await {
-                if write
-                    .send(tokio_websockets::Message::text(text))
-                    .await
-                    .is_err()
-                {
-                    break;
+            loop {
+                tokio::select! {
+                    text = rx.recv() => {
+                        let Some(text) = text else { break };
+                        if write
+                            .send(tokio_websockets::Message::text(text))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(PING_INTERVAL) => {
+                        if !writer_alive.load(Ordering::Relaxed)
+                            || write
+                                .send(tokio_websockets::Message::ping(Vec::new()))
+                                .await
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
                 }
+            }
+            writer_alive.store(false, Ordering::Relaxed);
+            if writer_health.conn_gen.load(Ordering::Relaxed) == generation {
+                writer_health.connected.store(false, Ordering::Relaxed);
             }
             let _ = write.close().await;
         });
         let reader_health = Arc::clone(&health);
         tokio::spawn(async move {
-            while let Some(frame) = read.next().await {
+            loop {
+                // Any frame (incl. pong to our ping) resets
+                // the idle clock; silence past the timeout
+                // means half-open/dead, so drop and let the
+                // next publish/query reconnect.
+                let Ok(Some(frame)) = tokio::time::timeout(READ_IDLE_TIMEOUT, read.next()).await
+                else {
+                    break;
+                };
                 let Ok(message) = frame else { break };
                 let Some(text) = message.as_text() else {
                     continue;
@@ -521,11 +610,20 @@ impl NostrPool {
                             }
                         }
                     }
+                    // AUTH challenges and NOTICEs need no
+                    // reply: probed relays accept our kinds
+                    // unauthenticated.
                     _ => {}
                 }
             }
-            reader_health.connected.store(false, Ordering::Relaxed);
-            reader_health.failures.fetch_add(1, Ordering::Relaxed);
+            alive.store(false, Ordering::Relaxed);
+            if reader_health.conn_gen.load(Ordering::Relaxed) == generation {
+                reader_health.connected.store(false, Ordering::Relaxed);
+                reader_health.failures.fetch_add(1, Ordering::Relaxed);
+            }
+            // Dropping waiters/subscribers wakes pending
+            // publish/query attempts immediately instead of
+            // leaving them to their timeouts.
             subs.lock().expect("subs mutex").clear();
             oks.lock().expect("oks mutex").clear();
         });
@@ -538,37 +636,85 @@ impl NostrPool {
 
     /// Publish one event to every relay; returns the OK
     /// count (the receipt). 0 = stored nowhere, retry.
+    /// Returns early once `HEALTHY_RELAY_OKS` relays accept
+    /// (or healthy is unreachable but something stored);
+    /// the total budget is `PUBLISH_TIMEOUT` including
+    /// connect, never connect + OK sequential tails.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal pool mutex is poisoned.
     pub async fn publish(&self, event: &SignedEvent) -> u32 {
+        use futures::stream::FuturesUnordered;
         let frame = serde_json::json!(["EVENT", event.json]).to_string();
-        let attempts = self.relays.iter().map(|url| {
-            let frame = frame.clone();
-            let id = event.id.clone();
-            async move {
-                let conn = self.conn(url).await?;
-                let (waiter_tx, waiter_rx) = oneshot::channel();
-                conn.oks
-                    .lock()
-                    .expect("oks mutex")
-                    .insert(id.clone(), waiter_tx);
-                if conn.tx.send(frame).await.is_err() {
-                    conn.oks.lock().expect("oks mutex").remove(&id);
-                    return None;
-                }
-                match tokio::time::timeout(PUBLISH_TIMEOUT, waiter_rx).await {
-                    Ok(Ok(true)) => Some(()),
-                    _ => {
+        let deadline = tokio::time::Instant::now() + PUBLISH_TIMEOUT;
+        // Waiters registered by in-flight attempts, so an
+        // early return can drop the pending ones instead of
+        // leaking an entry per abandoned publish.
+        let pending: Arc<Mutex<Vec<Arc<RelayConn>>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut attempts: FuturesUnordered<_> = self
+            .relays
+            .iter()
+            .map(|url| {
+                let frame = frame.clone();
+                let id = event.id.clone();
+                let pending = Arc::clone(&pending);
+                async move {
+                    let conn = self.conn(url, deadline).await?;
+                    let (waiter_tx, waiter_rx) = oneshot::channel();
+                    conn.oks
+                        .lock()
+                        .expect("oks mutex")
+                        .insert(id.clone(), waiter_tx);
+                    pending
+                        .lock()
+                        .expect("pending mutex")
+                        .push(Arc::clone(&conn));
+                    if conn.tx.send(frame).await.is_err() {
+                        conn.oks.lock().expect("oks mutex").remove(&id);
+                        return None;
+                    }
+                    if tokio::time::timeout_at(deadline, waiter_rx).await == Ok(Ok(true)) {
+                        Some(())
+                    } else {
                         conn.oks.lock().expect("oks mutex").remove(&id);
                         None
                     }
                 }
+            })
+            .collect();
+        let target = usize::try_from(HEALTHY_RELAY_OKS)
+            .unwrap_or(usize::MAX)
+            .min(self.relays.len());
+        let mut ok_count = 0usize;
+        let mut resolved = 0usize;
+        while let Some(result) = attempts.next().await {
+            resolved += 1;
+            if result.is_some() {
+                ok_count += 1;
             }
-        });
-        let results = futures::future::join_all(attempts).await;
-        u32::try_from(results.iter().filter(|r| r.is_some()).count()).unwrap_or(u32::MAX)
+            let still_pending = self.relays.len() - resolved;
+            if ok_count >= target || (ok_count > 0 && ok_count + still_pending < target) {
+                break;
+            }
+        }
+        drop(attempts);
+        for conn in pending.lock().expect("pending mutex").drain(..) {
+            conn.oks.lock().expect("oks mutex").remove(&event.id);
+        }
+        u32::try_from(ok_count).unwrap_or(u32::MAX)
     }
 
-    /// Query one kind+topic across every relay until EOSE
-    /// or `timeout` per relay.
+    /// Query one kind+topic across every relay. `timeout`
+    /// is the total budget including connect. Returns early
+    /// once an EOSE quorum answered (absence claimable,
+    /// corroboration sufficient) instead of waiting for the
+    /// slowest relay; a found event with quorum unreachable
+    /// also returns early.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an internal pool mutex is poisoned.
     pub async fn query(
         &self,
         kind: u64,
@@ -577,57 +723,91 @@ impl NostrPool {
         limit: usize,
         timeout: Duration,
     ) -> QueryOutcome {
-        let attempts = self.relays.iter().map(|url| async move {
-            let conn = self.conn(url).await?;
-            let sub = format!("a{}", self.sub_counter.fetch_add(1, Ordering::Relaxed));
-            let (msg_tx, mut msg_rx) = mpsc::channel::<RelayMsg>(512);
-            conn.subs
-                .lock()
-                .expect("subs mutex")
-                .insert(sub.clone(), msg_tx);
-            let filter = serde_json::json!({
-                "kinds": [kind],
-                "#t": [topic],
-                "since": since_secs,
-                "until": now_secs() + 300,
-                "limit": limit,
-            });
-            let req = serde_json::json!(["REQ", sub, filter]).to_string();
-            if conn.tx.send(req).await.is_err() {
-                conn.subs.lock().expect("subs mutex").remove(&sub);
-                return None;
-            }
-            let mut events = Vec::new();
-            let mut eose = false;
-            let deadline = tokio::time::Instant::now() + timeout;
-            loop {
-                match tokio::time::timeout_at(deadline, msg_rx.recv()).await {
-                    Ok(Some(RelayMsg::Event(event))) => {
-                        if events.len() < limit {
-                            events.push((url.clone(), event));
+        use futures::stream::FuturesUnordered;
+        let deadline = tokio::time::Instant::now() + timeout;
+        // Subscriptions registered by in-flight attempts,
+        // for cleanup on early return (previously a caller
+        // timeout dropped the query and leaked the sub on
+        // the relay until disconnect).
+        let pending: PendingSubs = Arc::new(Mutex::new(Vec::new()));
+        let mut attempts: FuturesUnordered<_> = self
+            .relays
+            .iter()
+            .map(|url| {
+                let pending = Arc::clone(&pending);
+                async move {
+                    let conn = self.conn(url, deadline).await?;
+                    let sub = format!("a{}", self.sub_counter.fetch_add(1, Ordering::Relaxed));
+                    let (msg_tx, mut msg_rx) = mpsc::channel::<RelayMsg>(512);
+                    conn.subs
+                        .lock()
+                        .expect("subs mutex")
+                        .insert(sub.clone(), msg_tx);
+                    pending
+                        .lock()
+                        .expect("pending mutex")
+                        .push((Arc::clone(&conn), sub.clone()));
+                    let filter = serde_json::json!({
+                        "kinds": [kind],
+                        "#t": [topic],
+                        "since": since_secs,
+                        "until": now_secs() + 300,
+                        "limit": limit,
+                    });
+                    let req = serde_json::json!(["REQ", sub, filter]).to_string();
+                    if conn.tx.send(req).await.is_err() {
+                        conn.subs.lock().expect("subs mutex").remove(&sub);
+                        return None;
+                    }
+                    let mut events = Vec::new();
+                    let mut eose = false;
+                    loop {
+                        match tokio::time::timeout_at(deadline, msg_rx.recv()).await {
+                            Ok(Some(RelayMsg::Event(event))) => {
+                                if events.len() < limit {
+                                    events.push((url.clone(), event));
+                                }
+                            }
+                            Ok(Some(RelayMsg::Eose)) => {
+                                eose = true;
+                                break;
+                            }
+                            Ok(Some(RelayMsg::Closed) | None) | Err(_) => break,
                         }
                     }
-                    Ok(Some(RelayMsg::Eose)) => {
-                        eose = true;
-                        break;
-                    }
-                    Ok(Some(RelayMsg::Closed) | None) | Err(_) => break,
+                    let close = serde_json::json!(["CLOSE", sub]).to_string();
+                    let _ = conn.tx.send(close).await;
+                    conn.subs.lock().expect("subs mutex").remove(&sub);
+                    Some((events, eose))
                 }
-            }
-            let close = serde_json::json!(["CLOSE", sub]).to_string();
-            let _ = conn.tx.send(close).await;
-            conn.subs.lock().expect("subs mutex").remove(&sub);
-            Some((events, eose))
-        });
-        let results = futures::future::join_all(attempts).await;
+            })
+            .collect();
         let mut outcome = QueryOutcome {
             relay_count: self.relays.len(),
             ..QueryOutcome::default()
         };
-        for result in results.into_iter().flatten() {
-            outcome.events.extend(result.0);
-            if result.1 {
-                outcome.eose_count += 1;
+        let needed = quorum(self.relays.len());
+        let mut resolved = 0usize;
+        while let Some(result) = attempts.next().await {
+            resolved += 1;
+            if let Some((events, eose)) = result {
+                outcome.events.extend(events);
+                if eose {
+                    outcome.eose_count += 1;
+                }
+            }
+            let still_pending = self.relays.len() - resolved;
+            if outcome.eose_count >= needed
+                || (!outcome.events.is_empty() && outcome.eose_count + still_pending < needed)
+            {
+                break;
+            }
+        }
+        drop(attempts);
+        for (conn, sub) in pending.lock().expect("pending mutex").drain(..) {
+            if conn.subs.lock().expect("subs mutex").remove(&sub).is_some() {
+                let close = serde_json::json!(["CLOSE", sub]).to_string();
+                let _ = conn.tx.try_send(close);
             }
         }
         outcome
@@ -682,7 +862,10 @@ mod tests {
     #[test]
     fn relay_sanitization_rules() {
         assert_eq!(sanitize_relays(&[]).len(), DEFAULT_NOSTR_RELAYS.len());
-        assert!(sanitize_relays(&["https://example.com".into()]).is_empty());
+        assert_eq!(
+            sanitize_relays(&["https://example.com".into()]),
+            Vec::<String>::new()
+        );
         assert_eq!(
             sanitize_relays(&[
                 "wss://relay.example.com/".into(),
@@ -697,9 +880,15 @@ mod tests {
 
     #[test]
     fn quorum_math() {
-        assert_eq!(quorum(8), 6);
-        assert_eq!(quorum(3), 3);
+        assert_eq!(quorum(8), 5);
+        assert_eq!(quorum(3), 2);
+        assert_eq!(quorum(2), 2);
         assert_eq!(quorum(1), 1);
         assert_eq!(quorum(0), 0);
+        // Healthy publish + quorum query always overlap.
+        assert!(
+            usize::try_from(HEALTHY_RELAY_OKS).unwrap_or(0) + quorum(DEFAULT_NOSTR_RELAYS.len())
+                > DEFAULT_NOSTR_RELAYS.len()
+        );
     }
 }

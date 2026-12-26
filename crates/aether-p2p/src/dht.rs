@@ -17,6 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use ed25519_dalek::Signer as _;
 use futures::StreamExt as _;
 use iroh::{
     EndpointAddr, EndpointId, SecretKey,
@@ -56,7 +57,7 @@ const REPUBLISH_DELAY: Duration = Duration::from_mins(15);
 pub const MAX_REPUBLISH_DELAY: Duration = Duration::from_mins(30);
 /// Shortest republish interval.
 pub const MIN_REPUBLISH_DELAY: Duration = Duration::from_secs(60);
-const MIN_HEALTHY_PUBLISH_NODES: u32 = 5;
+const MIN_HEALTHY_PUBLISH_NODES: u32 = crate::nostr::HEALTHY_RELAY_OKS;
 const MAX_PENDING_OBSERVATION_AGE_MILLIS: u64 = (DHT_RECORD_TTL_SECS as u64) * 1000;
 const PUBLISH_DEBOUNCE_DELAY: Duration = Duration::from_millis(50);
 
@@ -449,7 +450,6 @@ fn build_endpoint_envelope(
         if json.len() <= 8192 {
             let authored = now_millis();
             let signing = ed25519_dalek::SigningKey::from_bytes(&secret.to_bytes());
-            use ed25519_dalek::Signer as _;
             let signature = signing.sign(&endpoint_signable(&secret.public(), authored, &json));
             let mut envelope = vec![1u8];
             envelope.extend_from_slice(&authored.to_be_bytes());
@@ -459,9 +459,7 @@ fn build_endpoint_envelope(
         }
         if sockets.len() > 1 {
             sockets.pop();
-        } else if user_data.take().is_some() {
-        } else if relays.pop().is_some() {
-        } else {
+        } else if user_data.take().is_none() && relays.pop().is_none() {
             return Err("signed endpoint record does not fit relay event cap".to_string());
         }
     }
@@ -573,12 +571,8 @@ pub struct DhtDiscovery {
 }
 
 impl DhtDiscovery {
-    fn from_parts(
-        relays: Vec<String>,
-        secret_key: Option<SecretKey>,
-        hidden_presence: bool,
-    ) -> Self {
-        let pool = Arc::new(crate::nostr::NostrPool::new(&relays));
+    fn from_parts(relays: &[String], secret_key: Option<SecretKey>, hidden_presence: bool) -> Self {
+        let pool = Arc::new(crate::nostr::NostrPool::new(relays));
         Self {
             inner: Arc::new(Inner {
                 relays: pool.relays().to_vec(),
@@ -638,7 +632,7 @@ impl DhtDiscovery {
         hidden_presence: bool,
     ) -> crate::Result<Self> {
         Ok(Self::from_parts(
-            Self::relay_list(cached, custom),
+            &Self::relay_list(cached, custom),
             Some(secret),
             hidden_presence,
         ))
@@ -668,7 +662,11 @@ impl DhtDiscovery {
     ///
     /// Never currently.
     pub fn new_with_cached(cached: &[String]) -> crate::Result<Self> {
-        Ok(Self::from_parts(Self::relay_list(cached, &[]), None, false))
+        Ok(Self::from_parts(
+            &Self::relay_list(cached, &[]),
+            None,
+            false,
+        ))
     }
 
     /// Publishing, plus cached relay URLs.
@@ -682,7 +680,7 @@ impl DhtDiscovery {
         hidden_presence: bool,
     ) -> crate::Result<Self> {
         Ok(Self::from_parts(
-            Self::relay_list(cached, &[]),
+            &Self::relay_list(cached, &[]),
             Some(secret),
             hidden_presence,
         ))
@@ -695,7 +693,7 @@ impl DhtDiscovery {
     ///
     /// Never currently.
     pub fn with_bootstrap(bootstrap: &[String]) -> crate::Result<Self> {
-        Ok(Self::from_parts(bootstrap.to_vec(), None, false))
+        Ok(Self::from_parts(bootstrap, None, false))
     }
 
     /// Publishing over exactly `bootstrap` relay URLs.
@@ -708,11 +706,7 @@ impl DhtDiscovery {
         bootstrap: &[String],
         hidden_presence: bool,
     ) -> crate::Result<Self> {
-        Ok(Self::from_parts(
-            bootstrap.to_vec(),
-            Some(secret),
-            hidden_presence,
-        ))
+        Ok(Self::from_parts(bootstrap, Some(secret), hidden_presence))
     }
 
     /// Configured relay URLs.
@@ -743,7 +737,7 @@ impl DhtDiscovery {
     /// Set listen-only (hidden presence).
     pub fn set_listen_only(&self, listen_only: bool) {
         let _ = self.inner.publish_gate.set_hidden(listen_only);
-        self.inner.publish_notify.notify_waiters();
+        self.inner.publish_notify.notify_one();
     }
 
     /// Whether listen-only right now.
@@ -839,7 +833,7 @@ impl DhtDiscovery {
         let data = data.apply_filter(&AddrFilter::unfiltered()).into_owned();
         *lock(&self.inner.pending_publish) = Some((data, now_millis()));
         self.ensure_publish_task();
-        self.inner.publish_notify.notify_waiters();
+        self.inner.publish_notify.notify_one();
     }
 
     fn ensure_publish_task(&self) {
@@ -856,7 +850,7 @@ impl DhtDiscovery {
             u64::try_from(clamp_republish_delay(interval).as_millis()).unwrap_or(900_000),
             Ordering::Relaxed,
         );
-        self.inner.republish_notify.notify_waiters();
+        self.inner.republish_notify.notify_one();
     }
 
     /// Current republish cadence.

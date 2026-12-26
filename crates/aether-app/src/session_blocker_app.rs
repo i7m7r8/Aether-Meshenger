@@ -1349,12 +1349,12 @@ mod tests {
         let deposit = Some(Recorded::new(SessionBlocker::RecordNotFound, at));
         assert_eq!(
             suffix_observed(None, deposit, false, true, at + 125_000, false),
-            "RECORD_NOT_FOUND — identity record not on DHT yet (2 min ago) \
+            "RECORD_NOT_FOUND — identity record not on Nostr relays yet (2 min ago) \
  · add fresh invite"
         );
         assert_eq!(
             suffix_observed(None, deposit, false, true, at + 125_000, true),
-            "RECORD_NOT_FOUND — identity record এখনো DHT-তে নেই (২ মিনিট আগে) \
+            "RECORD_NOT_FOUND — identity record এখনো Nostr রিলেতে নেই (২ মিনিট আগে) \
  · নতুন invite যোগ করুন"
         );
         // Record invalid / timeout: retryable, no CTA.
@@ -1619,7 +1619,7 @@ mod tests {
         );
         assert_eq!(
             suffix_dht_off(true),
-            "DHT_OFF — Settings-এ DHT discovery বন্ধ (৯ সেকেন্ড আগে)"
+            "DHT_OFF — Settings-এ Nostr রিলে আবিষ্কার বন্ধ (৯ সেকেন্ড আগে)"
         );
     }
 
@@ -1787,7 +1787,7 @@ mod tests {
                 at,
                 true,
             ),
-            "DHT_OFF — Settings-এ DHT discovery বন্ধ"
+            "DHT_OFF — Settings-এ Nostr রিলে আবিষ্কার বন্ধ"
         );
     }
 

@@ -827,7 +827,7 @@ fn publish_attempt_due(
 /// identity record), and extra slot copies are tried
 /// first (see `publish_deposit_copies` and the identity
 /// slots 1/2 copies).
-const HEALTHY_STORED_AT: u32 = 5;
+const HEALTHY_STORED_AT: u32 = 4; // = aether_p2p HEALTHY_RELAY_OKS
 const DEGRADED_RETRY_MILLIS: u64 = 90 * 1000;
 const IDENTITY_PUBLISH_DEGRADED_RETRY_MILLIS: u64 = DEGRADED_RETRY_MILLIS;
 
@@ -8680,7 +8680,7 @@ mod tests {
         assert!(!identity_publish_degraded(20));
         assert_eq!(IDENTITY_PUBLISH_DEGRADED_RETRY_MILLIS, 90_000);
         // Shared deposit/identity threshold + identity slots.
-        assert_eq!(HEALTHY_STORED_AT, 5);
+        assert_eq!(HEALTHY_STORED_AT, 4);
         assert_eq!(DEGRADED_RETRY_MILLIS, 90_000);
         assert!(!store_healthy(4));
         assert!(store_healthy(5));

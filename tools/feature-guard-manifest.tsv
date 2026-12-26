@@ -299,7 +299,7 @@ crates/aether-p2p/src/fragment.rs	295
 crates/aether-p2p/src/identity.rs	81
 crates/aether-p2p/src/lib.rs	75
 crates/aether-p2p/src/node.rs	2447
-crates/aether-p2p/src/nostr.rs	348
+crates/aether-p2p/src/nostr.rs	447
 crates/aether-p2p/src/port_mapping.rs	791
 crates/aether-p2p/src/presence_gate.rs	123
 crates/aether-p2p/src/protocol.rs	743
