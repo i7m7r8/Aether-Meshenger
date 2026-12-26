@@ -316,6 +316,25 @@ pub(crate) struct FirstContactState {
     /// 5 `WAKE_FAILED`. Diagnostics token, no peer id.
     last_wake_code: AtomicU64,
     last_wake_millis: AtomicU64,
+    /// Sender-side Initiate deposit diagnostic totals. Aggregate-only:
+    /// never store peer/device ids or DHT keys. A started publish
+    /// without a completed outcome is in-flight or interrupted.
+    sender_create_calls: AtomicU64,
+    sender_create_deferred: AtomicU64,
+    sender_identity_found: AtomicU64,
+    sender_identity_not_found: AtomicU64,
+    sender_identity_invalid: AtomicU64,
+    sender_identity_timeout: AtomicU64,
+    sender_identity_error: AtomicU64,
+    sender_publish_started: AtomicU64,
+    sender_publish_healthy: AtomicU64,
+    sender_publish_degraded: AtomicU64,
+    sender_publish_empty: AtomicU64,
+    sender_publish_slots: AtomicU64,
+    sender_publish_stored_at_sum: AtomicU64,
+    sender_publish_errors: AtomicU64,
+    sender_publish_readback_verified: AtomicU64,
+    sender_publish_last_finished_millis: AtomicU64,
     /// Verified invite bundles handed in by invite parsing
     /// (see [`note_verified_invite_bundle`]): deposit
     /// creation seals to one directly, skipping the DHT
@@ -490,6 +509,32 @@ fn drop_counts_token(fc: &FirstContactState) -> String {
     }
 }
 
+/// Aggregate one sender-side Initiate publish result. `stored_at`
+/// is BEP 44's weakest-chunk replication receipt, not a count of
+/// unique DHT nodes across attempts. Error strings remain local to
+/// existing warnings and are deliberately not exported.
+fn record_sender_publish_outcome(fc: &FirstContactState, outcome: &DepositPublishOutcome) {
+    if outcome.healthy() {
+        fc.sender_publish_healthy.fetch_add(1, Ordering::SeqCst);
+    } else if outcome.degraded() {
+        fc.sender_publish_degraded.fetch_add(1, Ordering::SeqCst);
+    } else {
+        fc.sender_publish_empty.fetch_add(1, Ordering::SeqCst);
+    }
+    fc.sender_publish_slots
+        .fetch_add(outcome.slots_tried as u64, Ordering::SeqCst);
+    fc.sender_publish_stored_at_sum
+        .fetch_add(u64::from(outcome.best_stored_at), Ordering::SeqCst);
+    fc.sender_publish_errors
+        .fetch_add(outcome.errors as u64, Ordering::SeqCst);
+    if outcome.verified_stored_at > 0 {
+        fc.sender_publish_readback_verified
+            .fetch_add(1, Ordering::SeqCst);
+    }
+    fc.sender_publish_last_finished_millis
+        .store(now_millis(), Ordering::SeqCst);
+}
+
 /// Scrubbed at source: raw epoch never emitted; age carries staleness.
 pub(crate) fn inbox_poll_ledger_line() -> String {
     let fc = global_fc();
@@ -498,7 +543,7 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
     let archive_finished = fc.archive_last_poll_finished_millis.load(Ordering::SeqCst);
     let drop = fc.inbox_last_drop_millis.load(Ordering::SeqCst);
     format!(
-        "inbox_poll age_ms={} outcome={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={} wake_code={} wake_age_ms={}",
+        "inbox_poll age_ms={} outcome={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={} wake_code={} wake_age_ms={} sender_create={} sender_deferred={} sender_identity_found={} sender_identity_not_found={} sender_identity_invalid={} sender_identity_timeout={} sender_identity_error={} sender_publish_started={} sender_publish_age_ms={} sender_publish_healthy={} sender_publish_degraded={} sender_publish_empty={} sender_publish_slots={} sender_publish_stored_at_sum={} sender_publish_errors={} sender_publish_readback_verified={}",
         ledger_age_millis(finished, now),
         poll_outcome_name(fc.inbox_last_outcome.load(Ordering::SeqCst)),
         fc.inbox_last_found.load(Ordering::SeqCst),
@@ -523,6 +568,26 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
         drop_counts_token(fc),
         fc.last_wake_code.load(Ordering::SeqCst),
         ledger_age_millis(fc.last_wake_millis.load(Ordering::SeqCst), now),
+        fc.sender_create_calls.load(Ordering::SeqCst),
+        fc.sender_create_deferred.load(Ordering::SeqCst),
+        fc.sender_identity_found.load(Ordering::SeqCst),
+        fc.sender_identity_not_found.load(Ordering::SeqCst),
+        fc.sender_identity_invalid.load(Ordering::SeqCst),
+        fc.sender_identity_timeout.load(Ordering::SeqCst),
+        fc.sender_identity_error.load(Ordering::SeqCst),
+        fc.sender_publish_started.load(Ordering::SeqCst),
+        ledger_age_millis(
+            fc.sender_publish_last_finished_millis
+                .load(Ordering::SeqCst),
+            now
+        ),
+        fc.sender_publish_healthy.load(Ordering::SeqCst),
+        fc.sender_publish_degraded.load(Ordering::SeqCst),
+        fc.sender_publish_empty.load(Ordering::SeqCst),
+        fc.sender_publish_slots.load(Ordering::SeqCst),
+        fc.sender_publish_stored_at_sum.load(Ordering::SeqCst),
+        fc.sender_publish_errors.load(Ordering::SeqCst),
+        fc.sender_publish_readback_verified.load(Ordering::SeqCst),
     )
 }
 
@@ -1475,6 +1540,9 @@ struct DepositPublishOutcome {
     verified_stored_at: u32,
     readback_probes: usize,
     last_error: Option<String>,
+    /// Number of slot publish calls that returned an error.
+    /// Error strings remain local to logs and are not exported.
+    errors: usize,
 }
 
 impl DepositPublishOutcome {
@@ -1530,6 +1598,7 @@ async fn publish_deposit_copies(
         verified_stored_at: 0,
         readback_probes: 0,
         last_error: None,
+        errors: 0,
     };
     for slot in deposit_copy_slots(base_slot, kind) {
         if !deposit_copy_should_continue(
@@ -1588,7 +1657,10 @@ async fn publish_deposit_copies(
                     );
                 }
             }
-            Err(e) => outcome.last_error = Some(e.to_string()),
+            Err(e) => {
+                outcome.errors += 1;
+                outcome.last_error = Some(e.to_string());
+            }
         }
     }
     outcome
@@ -4143,6 +4215,7 @@ async fn drive_pending_deposits(
                 entry.last_attempt_millis = now;
             }
         });
+        fc.sender_publish_started.fetch_add(1, Ordering::SeqCst);
         let outcome = publish_deposit_copies(
             dht,
             &deposit.recipient_fingerprint,
@@ -4152,6 +4225,7 @@ async fn drive_pending_deposits(
             now,
         )
         .await;
+        record_sender_publish_outcome(fc, &outcome);
         // Merge by deposit id into fresh state; if the entry
         // was replaced/cleared while the puts were in flight,
         // the outcome belongs to a dead deposit — drop it.
@@ -4403,6 +4477,7 @@ async fn recreate_glare_deposit(
     // exactly like ordinary create; UNPUBLISHED now means
     // only no-put-attempted/derived, never in-flight.
     session_blocker_app::record_deposit(peer_id, SessionBlocker::DepositPublishing);
+    fc.sender_publish_started.fetch_add(1, Ordering::SeqCst);
     let outcome = publish_deposit_copies(
         dht,
         &marker.recipient_fingerprint,
@@ -4412,6 +4487,7 @@ async fn recreate_glare_deposit(
         now,
     )
     .await;
+    record_sender_publish_outcome(fc, &outcome);
     update_deposits(state, fc, |deposits| {
         for pending in deposits
             .iter_mut()
@@ -4791,6 +4867,7 @@ async fn create_deposit(
     // not due / identity already held).
     prelim_identity: Option<IdentityFetchOutcome>,
 ) {
+    fc.sender_create_calls.fetch_add(1, Ordering::SeqCst);
     // slice6 deposit-bypass-dial: a direct initiation in
     // flight owns the pending handshake, so creation must
     // defer — but BEFORE the identity fetch and WITHOUT
@@ -4805,6 +4882,7 @@ async fn create_deposit(
     // cadence round retries the moment the marker clears
     // (dial failure) or expires (30 s, no Respond).
     if state.handshake_inflight(device_id) || deposit_pending(fc, device_id) {
+        fc.sender_create_deferred.fetch_add(1, Ordering::SeqCst);
         info!(
             "first-contact deposit for {peer_id} deferred: direct handshake in flight or deposit already pending"
         );
@@ -4916,6 +4994,7 @@ async fn create_deposit(
         };
         let resolved = match fetched {
             Ok(IdentityRecordFetch::Found(record)) => {
+                fc.sender_identity_found.fetch_add(1, Ordering::SeqCst);
                 if record.endpoint_id == device_id {
                     // Seed the persistent cache from a fetched
                     // signed-only bundle (QR invites carry no
@@ -4987,10 +5066,12 @@ async fn create_deposit(
                 }
             }
             Ok(IdentityRecordFetch::NotFound) => {
+                fc.sender_identity_not_found.fetch_add(1, Ordering::SeqCst);
                 info!("first-contact identity record for {peer_id} not on DHT yet");
                 held_fallback(SessionBlocker::RecordNotFound, "not on DHT yet")
             }
             Ok(IdentityRecordFetch::Invalid) => {
+                fc.sender_identity_invalid.fetch_add(1, Ordering::SeqCst);
                 warn!(
                     "first-contact identity record for {peer_id} present but unverified (squatter/expired)"
                 );
@@ -5000,10 +5081,12 @@ async fn create_deposit(
                 )
             }
             Ok(IdentityRecordFetch::TimedOut) => {
+                fc.sender_identity_timeout.fetch_add(1, Ordering::SeqCst);
                 warn!("first-contact identity record fetch for {peer_id} timed out");
                 held_fallback(SessionBlocker::RecordTimeout, "fetch timed out")
             }
             Err(e) => {
+                fc.sender_identity_error.fetch_add(1, Ordering::SeqCst);
                 warn!("first-contact identity record fetch for {peer_id} failed: {e}");
                 held_fallback(SessionBlocker::DepositFetchFailed, "fetch failed")
             }
@@ -5015,6 +5098,7 @@ async fn create_deposit(
     };
     let device_id: &str = adopted_endpoint.as_deref().unwrap_or(device_id);
     if adopted_endpoint.is_some() && deposit_pending(fc, device_id) {
+        fc.sender_create_deferred.fetch_add(1, Ordering::SeqCst);
         return;
     }
     if let Err(e) = note_peer_identity(state, device_id, target.identity()) {
@@ -5176,6 +5260,7 @@ async fn create_deposit(
     let sealed = {
         let _establish_guard = establish_claim_lock().lock();
         if state.handshake_inflight(device_id) {
+            fc.sender_create_deferred.fetch_add(1, Ordering::SeqCst);
             // A direct initiation already owns the pending
             // handshake; depositing now would overwrite it
             // and strand its Respond. Next round retries.
@@ -5183,6 +5268,7 @@ async fn create_deposit(
             return;
         }
         let Some(claim) = claim_deposit_pending(fc, device_id, now) else {
+            fc.sender_create_deferred.fetch_add(1, Ordering::SeqCst);
             info!("first-contact deposit for {peer_id} deferred: deposit already pending");
             return;
         };
@@ -5285,8 +5371,10 @@ async fn create_deposit(
         SessionBlocker::DepositPublishing,
     );
     let deposit_id_hex = hex_encode(&sealed.deposit_id);
+    fc.sender_publish_started.fetch_add(1, Ordering::SeqCst);
     let outcome =
         publish_deposit_copies(dht, fingerprint, slot, DepositKind::Initiate, &sealed, now).await;
+    record_sender_publish_outcome(fc, &outcome);
     update_deposits(state, fc, |deposits| {
         for deposit in deposits
             .iter_mut()
@@ -7916,6 +8004,44 @@ fn clear_deposit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_publish_diagnostics_aggregate_only_counts_and_receipts() {
+        let fc = FirstContactState::new();
+        let healthy = DepositPublishOutcome {
+            best_stored_at: 5,
+            slots_tried: 3,
+            verified_stored_at: 5,
+            readback_probes: 1,
+            last_error: None,
+            errors: 0,
+        };
+        let failed = DepositPublishOutcome {
+            best_stored_at: 0,
+            slots_tried: 4,
+            verified_stored_at: 0,
+            readback_probes: 0,
+            last_error: Some("test-only secret-like detail".to_string()),
+            errors: 4,
+        };
+        record_sender_publish_outcome(&fc, &healthy);
+        record_sender_publish_outcome(&fc, &failed);
+        assert_eq!(fc.sender_publish_healthy.load(Ordering::SeqCst), 1);
+        assert_eq!(fc.sender_publish_degraded.load(Ordering::SeqCst), 0);
+        assert_eq!(fc.sender_publish_empty.load(Ordering::SeqCst), 1);
+        assert_eq!(fc.sender_publish_slots.load(Ordering::SeqCst), 7);
+        assert_eq!(fc.sender_publish_stored_at_sum.load(Ordering::SeqCst), 5);
+        assert_eq!(fc.sender_publish_errors.load(Ordering::SeqCst), 4);
+        assert_eq!(
+            fc.sender_publish_readback_verified.load(Ordering::SeqCst),
+            1
+        );
+        assert!(
+            fc.sender_publish_last_finished_millis
+                .load(Ordering::SeqCst)
+                > 0
+        );
+    }
 
     #[test]
     fn hidden_linked_book_startup_publishes_nothing() {

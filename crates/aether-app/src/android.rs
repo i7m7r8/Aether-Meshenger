@@ -6426,6 +6426,34 @@ pub fn android_main(app: slint::android::AndroidApp) {
 }
 
 #[cfg(target_os = "android")]
+fn initialize_rustls_platform_verifier(app: &slint::android::AndroidApp) -> Result<(), String> {
+    let vm = java_vm(app).ok_or_else(|| "Android JavaVM is unavailable".to_owned())?;
+    let activity_raw = app.activity_as_ptr() as jni::sys::jobject;
+    vm.attach_current_thread(|env| -> jni::errors::Result<()> {
+        // AndroidApp exposes this as an unowned JNI global reference. Borrow
+        // it as a checked Global wrapper, then create a local reference for
+        // this JNI frame; neither wrapper takes ownership of AndroidApp's ref.
+        // SAFETY: `app` remains borrowed for this synchronous closure, and
+        // android-activity guarantees its activity_as_ptr global stays valid
+        // while AndroidApp is alive. The global is not deleted here.
+        let activity_global = unsafe {
+            env.as_cast_raw::<jni::refs::Global<jni::objects::JObject<'static>>>(&activity_raw)?
+        };
+        let activity = env.new_local_ref(&activity_global)?;
+        let application_context = env
+            .call_method(
+                &activity,
+                jni::jni_str!("getApplicationContext"),
+                jni::jni_sig!("()Landroid/content/Context;"),
+                &[],
+            )?
+            .l()?;
+        rustls_platform_verifier::android::init_with_env(env, application_context)
+    })
+    .map_err(|error| format!("Android JVM initialization failed: {error}"))
+}
+
+#[cfg(target_os = "android")]
 fn android_main_inner(app: slint::android::AndroidApp) {
     // One UI per process (see the module lifecycle note): a second
     // entry means the first activity was destroyed but the process
@@ -6440,6 +6468,13 @@ fn android_main_inner(app: slint::android::AndroidApp) {
              exiting so the next launch starts a fresh process"
         );
         std::process::exit(0);
+    }
+    // Initialize the JVM-backed system trust verifier before any app
+    // setup can start peer, push, or other TLS networking. Never fall
+    // back to bundled roots or a permissive verifier on failure.
+    if let Err(error) = initialize_rustls_platform_verifier(&app) {
+        eprintln!("aether: refusing Android startup without rustls verifier: {error}");
+        std::process::exit(1);
     }
     // Publish the activity handle first: asset reads (sticker/GIF
     // pickers) run after startup, from the UI thread.
@@ -6502,6 +6537,18 @@ fn android_main_inner(app: slint::android::AndroidApp) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rustls_verifier_manifest_uses_restrictive_network_security_config() {
+        let manifest = include_str!("../android/AndroidManifest.xml");
+        let config = include_str!("../android/res/xml/network_security_config.xml");
+        assert!(
+            manifest.contains("android:networkSecurityConfig=\"@xml/network_security_config\"")
+        );
+        assert!(manifest.contains("android:usesCleartextTraffic=\"false\""));
+        assert!(config.contains("<base-config cleartextTrafficPermitted=\"false\" />"));
+        assert!(config.contains("<domain-config cleartextTrafficPermitted=\"true\">"));
+    }
 
     #[test]
     fn runtime_permissions_are_all_declared_in_the_manifest() {

@@ -1,8 +1,8 @@
 # aether Android packaging
 
 This directory holds everything needed to package the real aether Slint
-app as an Android APK — no Gradle, no Kotlin; the small Java glue
-under `java/org/aether/` is compiled to DEX by the packager itself.
+app as an Android APK — no Gradle. The Java glue and the vendored
+rustls Android Kotlin bridge are compiled to DEX by `cargo-apk2` itself.
 The packager is
 [cargo-apk2](https://crates.io/crates/cargo-apk2), which builds the Rust
 cdylib with the NDK toolchain and assembles the APK with `aapt2`.
@@ -11,7 +11,7 @@ cdylib with the NDK toolchain and assembles the APK with `aapt2`.
 
 ```text
 crates/aether-app/android/
-├── AndroidManifest.xml        # authoritative manifest (com.aethermesh.p2p.qzkxvm, 2.0.0/100)
+├── AndroidManifest.xml        # authoritative manifest (com.aethermesh.p2p.qzkxvm, 2.0.1/101)
 ├── README.md                  # this file
 ├── ic_launcher.svg            # icon source: geometric æ + 3 teal mesh nodes on navy
 ├── ic_launcher_512.png        # 512px store/listing raster of the same artwork
@@ -21,13 +21,39 @@ crates/aether-app/android/
 │   ├── IncomingCallActivity.java # full-screen ringing-call surface
 │   ├── GpsFixHelper.java      # real GPS fix for live location sharing
 │   ├── VideoTranscoder.java    # MediaCodec video send-quality transcode
-│   └── ScreenCaptureActivity.java  # MediaProjection permission flow + frames
+│   ├── ScreenCaptureActivity.java  # MediaProjection permission flow + frames
+│   └── org/rustls/platformverifier/BuildConfig.java # release TEST=false constant
+├── kotlin/org/rustls/platformverifier/CertificateVerifier.kt # upstream bridge
+├── third_party/rustls-platform-verifier-android/ # upstream license + provenance
 └── res/
     ├── drawable/ic_launcher_{background,foreground,monochrome}.xml
     ├── mipmap-anydpi-v26/ic_launcher.xml   # adaptive icon (API 26+)
-    └── mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/
-        └── ic_launcher.png    # legacy launcher raster, 48-192 px
+    ├── mipmap-{mdpi,hdpi,xhdpi,xxhdpi,xxxhdpi}/
+    │   └── ic_launcher.png    # legacy launcher raster, 48-192 px
+    └── xml/network_security_config.xml # upstream revocation-host allowlist
 ```
+
+## Android TLS trust
+
+Android uses `rustls-platform-verifier` 0.7.1 and its 0.2.0 Android
+companion. The Kotlin bridge is vendored from upstream commit
+`252e25161a91af476cbea620e29d277592d27ec7`; MIT and Apache-2.0 license
+texts and provenance are in `third_party/rustls-platform-verifier-android/`.
+`src/android.rs` initializes it with the process `Application` context
+before the app starts any networking and exits on initialization failure.
+
+`network_security_config.xml` is the matching upstream resource: cleartext
+is denied by its base config and permitted only for its enumerated CRL
+hosts, so Android can fetch certificate revocation lists. The manifest
+references it and retains `usesCleartextTraffic=false`; do not remove the
+resource or replace it with a global cleartext exception. This verifier
+uses Android's trust manager while rustls continues to check TLS names,
+validity, and certificate-chain constraints.
+
+`cargo-apk2` 1.6.0 compiles Kotlin when `kotlin_sources` and `KOTLIN_HOME`
+are set; it requires the JDK `jar` tool and adds `kotlin-stdlib.jar` to the
+APK DEX. Android CI pins the standalone Kotlin compiler to 2.2.10 and checks
+the packaged verifier, Kotlin runtime, and network security XML.
 
 The sticker and GIF packs shipped in the APK come from
 `crates/aether-app/assets/` (referenced as `assets = "assets"` in
@@ -75,7 +101,8 @@ Android entry point as a library:
 Prerequisites: Rust stable with the `aarch64-linux-android` target, an
 Android SDK with platform android-37.2, build-tools 37.0.0 and
 NDK r30 LTS (30.0.16248370, latest stable Dec 2026; r31 is beta),
-plus `cargo-ndk` 4.1.2 + `cargo-apk2` 1.6.0:
+a JDK with `javac`/`jar`, standalone Kotlin compiler 2.2.10, plus
+`cargo-ndk` 4.1.2 + `cargo-apk2` 1.6.0:
 
 ```bash
 rustup target add aarch64-linux-android

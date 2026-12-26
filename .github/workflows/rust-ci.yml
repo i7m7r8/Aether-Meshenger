@@ -168,7 +168,7 @@ jobs:
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --workspace --lib --no-deps
 
   android-check:
-    name: Android cross-check (arm64, no Gradle / Kotlin)
+    name: Android cross-check (arm64, no Gradle)
     # Quality only: manual + nightly, never gates the APK.
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
     runs-on: ubuntu-latest
@@ -221,7 +221,8 @@ jobs:
           javac -Xlint:all -Werror \
             -cp "$ANDROID_HOME/platforms/$ANDROID_PLATFORM_PACKAGE/android.jar" \
             -d "$RUNNER_TEMP/java-check" \
-            crates/aether-app/android/java/org/aether/*.java
+            crates/aether-app/android/java/org/aether/*.java \
+            crates/aether-app/android/java/org/rustls/platformverifier/BuildConfig.java
       - run: cargo check --workspace --all-targets --exclude aether-desktop --target aarch64-linux-android
 
   android-apk:
@@ -308,6 +309,29 @@ jobs:
           # only pay it on a cache miss. Same pinned versions.
           command -v cargo-ndk >/dev/null || cargo install cargo-ndk --version 4.1.2 --locked
           command -v cargo-apk2 >/dev/null || cargo install cargo-apk2 --version 1.6.0 --locked
+      - name: Cache Kotlin compiler 2.2.10
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/aether/kotlin-2.2.10
+          key: kotlin-compiler-2.2.10-${{ runner.os }}
+      - name: Install pinned Kotlin compiler
+        run: |
+          KOTLIN_VERSION=2.2.10
+          KOTLIN_ROOT="$HOME/.cache/aether/kotlin-2.2.10"
+          if [ ! -x "$KOTLIN_ROOT/kotlinc/bin/kotlinc" ]; then
+            mkdir -p "$KOTLIN_ROOT"
+            curl --fail --location --retry 3 --retry-all-errors \
+              "https://github.com/JetBrains/kotlin/releases/download/v$KOTLIN_VERSION/kotlin-compiler-$KOTLIN_VERSION.zip" \
+              --output "$RUNNER_TEMP/kotlin-compiler-$KOTLIN_VERSION.zip"
+            unzip -q "$RUNNER_TEMP/kotlin-compiler-$KOTLIN_VERSION.zip" -d "$KOTLIN_ROOT"
+          fi
+          echo "KOTLIN_HOME=$KOTLIN_ROOT/kotlinc" >> "$GITHUB_ENV"
+          echo "$KOTLIN_ROOT/kotlinc/bin" >> "$GITHUB_PATH"
+          test -x "$KOTLIN_ROOT/kotlinc/bin/kotlinc"
+          test -f "$KOTLIN_ROOT/kotlinc/lib/kotlin-stdlib.jar"
+          command -v javac
+          command -v jar
+          "$KOTLIN_ROOT/kotlinc/bin/kotlinc" -version
       - name: Resolve version from manifest and guard tag
         id: version
         run: |
@@ -404,11 +428,17 @@ jobs:
           APK="${APKS[0]}"
           echo "APK_PATH=$APK" >> "$GITHUB_ENV"
           echo "Packaged APK: $APK"
-          unzip -l "$APK" | grep -q "lib/arm64-v8a/libaether.so"
-          unzip -l "$APK" | grep -q "lib/arm64-v8a/libc++_shared.so" || { echo "FATAL: libc++_shared.so missing from APK"; exit 1; }
-          unzip -l "$APK" | grep -q "classes.dex" || { echo "FATAL: classes.dex missing from APK (Java glue not packaged)"; exit 1; }
-          unzip -l "$APK" | grep -q "assets/stickers/" || { echo "FATAL: sticker assets missing from APK"; exit 1; }
-          unzip -l "$APK" | grep -q "assets/gifs/" || { echo "FATAL: GIF assets missing from APK"; exit 1; }
+          unzip -Z1 "$APK" > "$RUNNER_TEMP/aether-apk-files.txt"
+          grep -Fxq "lib/arm64-v8a/libaether.so" "$RUNNER_TEMP/aether-apk-files.txt"
+          grep -Fxq "lib/arm64-v8a/libc++_shared.so" "$RUNNER_TEMP/aether-apk-files.txt" || { echo "FATAL: libc++_shared.so missing from APK"; exit 1; }
+          grep -Fxq "classes.dex" "$RUNNER_TEMP/aether-apk-files.txt" || { echo "FATAL: classes.dex missing from APK (Java/Kotlin glue not packaged)"; exit 1; }
+          grep -Fxq "res/xml/network_security_config.xml" "$RUNNER_TEMP/aether-apk-files.txt" || { echo "FATAL: rustls network security config missing from APK"; exit 1; }
+          unzip -p "$APK" classes.dex > "$RUNNER_TEMP/aether-classes.dex"
+          strings "$RUNNER_TEMP/aether-classes.dex" > "$RUNNER_TEMP/aether-dex-strings.txt"
+          grep -Fq "org/rustls/platformverifier/CertificateVerifier" "$RUNNER_TEMP/aether-dex-strings.txt" || { echo "FATAL: rustls Kotlin verifier class missing from DEX"; exit 1; }
+          grep -Fq "kotlin/jvm/internal/Intrinsics" "$RUNNER_TEMP/aether-dex-strings.txt" || { echo "FATAL: Kotlin runtime missing from DEX"; exit 1; }
+          grep -Fq "assets/stickers/" "$RUNNER_TEMP/aether-apk-files.txt" || { echo "FATAL: sticker assets missing from APK"; exit 1; }
+          grep -Fq "assets/gifs/" "$RUNNER_TEMP/aether-apk-files.txt" || { echo "FATAL: GIF assets missing from APK"; exit 1; }
           "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" -c 4 "$APK" || { echo "FATAL: APK is not zipaligned"; exit 1; }
           AAPT2="$ANDROID_HOME/build-tools/$BUILD_TOOLS/aapt2"
           "$AAPT2" dump badging "$APK" | tee /tmp/badging.txt

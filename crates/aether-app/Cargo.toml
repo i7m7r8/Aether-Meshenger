@@ -128,6 +128,9 @@ slint-build = "1.19.1"
 slint = { version = "1.19", features = ["backend-android-activity-06"] }
 android-activity = "0.6"
 jni = "0.22"
+# Provides Android's system TrustManager-backed rustls verifier.
+# Startup initializes it in src/android.rs before networking.
+rustls-platform-verifier = "0.7.1"
 ndk = "0.9"
 # Android Keystore as the primary store-key backend (see
 # `keychain_entry` in src/lib.rs): `android-native-keyring-store`
@@ -161,9 +164,9 @@ rfd = "0.18"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# cargo-apk2 packaging configuration (no Gradle, no Kotlin; the
-# small Java glue under android/java is compiled to DEX by
-# cargo-apk2 itself).
+# cargo-apk2 packaging configuration (no Gradle). Java glue and the
+# upstream rustls Kotlin verifier bridge are compiled to DEX by
+# cargo-apk2 itself.
 # The APK is built from the cdylib library target (see android/README.md
 # for the wiring) with the hand-written manifest copied verbatim via
 # `manifest_override`; the values below mirror that manifest because
@@ -172,11 +175,13 @@ libc = "0.2"
 package = "com.aethermesh.p2p.qzkxvm"
 build_targets = ["aarch64-linux-android"]
 manifest_override = "android/AndroidManifest.xml"
-# Java sources compiled into DEX by cargo-apk2 (no Gradle/Kotlin):
-# the foreground call service and the MediaProjection capture
-# activity (see android/java/org/aether/). They are only compiled
-# for the APK; host builds never touch them.
+# Java sources compiled into DEX by cargo-apk2 (no Gradle): the
+# foreground call service, MediaProjection capture activity, and the
+# release BuildConfig.TEST=false shim for the verifier Kotlin source.
+# Android Kotlin verifier bridge is pinned to the upstream source used
+# by rustls-platform-verifier-android 0.2.0. Both remain APK-only.
 java_sources = "android/java"
+kotlin_sources = "android/kotlin"
 use_aapt2 = true
 resources = "android/res"
 assets = "assets"
