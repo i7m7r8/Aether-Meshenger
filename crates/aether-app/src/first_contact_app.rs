@@ -319,6 +319,11 @@ pub(crate) struct FirstContactState {
     /// Sender-side Initiate deposit diagnostic totals. Aggregate-only:
     /// never store peer/device ids or DHT keys. A started publish
     /// without a completed outcome is in-flight or interrupted.
+    tick_calls: AtomicU64,
+    round_starts: AtomicU64,
+    round_coalesced: AtomicU64,
+    round_stale_takeovers: AtomicU64,
+    round_no_dht: AtomicU64,
     sender_create_calls: AtomicU64,
     sender_create_deferred: AtomicU64,
     sender_identity_found: AtomicU64,
@@ -543,7 +548,7 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
     let archive_finished = fc.archive_last_poll_finished_millis.load(Ordering::SeqCst);
     let drop = fc.inbox_last_drop_millis.load(Ordering::SeqCst);
     format!(
-        "inbox_poll age_ms={} outcome={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={} wake_code={} wake_age_ms={} sender_create={} sender_deferred={} sender_identity_found={} sender_identity_not_found={} sender_identity_invalid={} sender_identity_timeout={} sender_identity_error={} sender_publish_started={} sender_publish_age_ms={} sender_publish_healthy={} sender_publish_degraded={} sender_publish_empty={} sender_publish_slots={} sender_publish_stored_at_sum={} sender_publish_errors={} sender_publish_readback_verified={}",
+        "inbox_poll age_ms={} outcome={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={} wake_code={} wake_age_ms={} sender_create={} sender_deferred={} sender_identity_found={} sender_identity_not_found={} sender_identity_invalid={} sender_identity_timeout={} sender_identity_error={} sender_publish_started={} sender_publish_age_ms={} sender_publish_healthy={} sender_publish_degraded={} sender_publish_empty={} sender_publish_slots={} sender_publish_stored_at_sum={} sender_publish_errors={} sender_publish_readback_verified={} tick={} round_starts={} round_coalesced={} stale_takeovers={} no_dht_rounds={}",
         ledger_age_millis(finished, now),
         poll_outcome_name(fc.inbox_last_outcome.load(Ordering::SeqCst)),
         fc.inbox_last_found.load(Ordering::SeqCst),
@@ -588,6 +593,11 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
         fc.sender_publish_stored_at_sum.load(Ordering::SeqCst),
         fc.sender_publish_errors.load(Ordering::SeqCst),
         fc.sender_publish_readback_verified.load(Ordering::SeqCst),
+        fc.tick_calls.load(Ordering::SeqCst),
+        fc.round_starts.load(Ordering::SeqCst),
+        fc.round_coalesced.load(Ordering::SeqCst),
+        fc.round_stale_takeovers.load(Ordering::SeqCst),
+        fc.round_no_dht.load(Ordering::SeqCst),
     )
 }
 
@@ -2011,6 +2021,7 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 /// no-op with DHT discovery off. Call every node tick.
 pub(crate) fn tick(state: &Arc<AppState>) {
     let fc = global_fc();
+    fc.tick_calls.fetch_add(1, Ordering::SeqCst);
     if !state.dht_enabled() {
         return;
     }
@@ -2123,6 +2134,7 @@ fn start_round(state: &Arc<AppState>, priority: RoundPriority) {
         == RoundStart::CoalesceUrgent
         && !round_stale(fc.round_started_millis.load(Ordering::SeqCst), now)
     {
+        fc.round_coalesced.fetch_add(1, Ordering::SeqCst);
         return;
     }
     if fc.round_running.load(Ordering::SeqCst)
@@ -2135,8 +2147,10 @@ fn start_round(state: &Arc<AppState>, priority: RoundPriority) {
         // inbox_poll never + sender_create=0. Take over;
         // the generation guard stops the wedged round
         // clearing the new round's flag when it unwinds.
+        fc.round_stale_takeovers.fetch_add(1, Ordering::SeqCst);
         warn!("first-contact round stale >180s; taking over");
     }
+    fc.round_starts.fetch_add(1, Ordering::SeqCst);
     let generation = fc.round_generation.fetch_add(1, Ordering::SeqCst) + 1;
     fc.round_started_millis.store(now, Ordering::SeqCst);
     fc.last_round_millis.store(now, Ordering::SeqCst);
@@ -2679,8 +2693,8 @@ pub(crate) fn persist_live_glare_back_deposit(
 /// first, then deposit (below), so an event deposit never
 /// queues behind the publish or maintenance.
 const ROUND_ORDER: [&str; 7] = [
-    "identity_record",
     "inbox_poll",
+    "identity_record",
     "pending_responds",
     "deposits",
     "membership_publish",
@@ -2736,6 +2750,7 @@ fn round_order(priority: RoundPriority) -> &'static [&'static str; 7] {
 async fn round(state: &Arc<AppState>, priority: RoundPriority) {
     let fc = global_fc();
     let Some(dht) = rendezvous_app::dht_client(state) else {
+        fc.round_no_dht.fetch_add(1, Ordering::SeqCst);
         // urgent-rx: diagnosable, throttled (dht_client also
         // logs the build failure itself).
         let now = now_millis();
@@ -2796,14 +2811,7 @@ async fn round_with(
     dht: &dyn aether_p2p::DhtRecordStore,
     priority: RoundPriority,
 ) {
-    debug_assert_eq!(
-        round_order(priority)[0],
-        if priority == RoundPriority::Routine {
-            "identity_record"
-        } else {
-            "inbox_poll"
-        }
-    );
+    debug_assert_eq!(round_order(priority)[0], "inbox_poll");
     // Every phase is time-bounded. Routine rounds publish the
     // identity record first; wake rounds poll first without
     // activating sender urgency; deposit-urgent rounds retain
@@ -9287,16 +9295,11 @@ mod tests {
 
     #[test]
     fn round_orders_keep_wake_poll_separate_from_sender_urgency() {
-        // Routine cadence remains identity-first.
+        // Routine cadence is inbox-first: a slow identity
+        // publish must never delay surfacing requests.
         assert_eq!(round_order(RoundPriority::Routine), &ROUND_ORDER);
-        assert_eq!(ROUND_ORDER[0], "identity_record");
-        assert!(
-            ROUND_ORDER
-                .iter()
-                .position(|s| *s == "identity_record")
-                .unwrap()
-                < ROUND_ORDER.iter().position(|s| *s == "inbox_poll").unwrap()
-        );
+        assert_eq!(ROUND_ORDER[0], "inbox_poll");
+        assert_eq!(ROUND_ORDER[1], "identity_record");
 
         // Wake/network events poll first but preserve the
         // ordinary relative order of sender work and publish.

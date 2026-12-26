@@ -20658,18 +20658,32 @@ fn startup_with_store(
         // fails to send and drops its node.
         let (bind_tx, bind_rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = bind_tx.send(bind_node_network(
-                &handle,
-                &settings,
-                &relay_url,
-                use_dht,
-                &store_key,
-                &cached_bootstrap,
-                &custom_bootstrap,
-                upnp_enabled,
-                hidden_presence,
-                &trust_cache, // slice2
-            ));
+            // Bind retry: one failed bind used to start
+            // offline for the whole process (inbox poll /
+            // deposits never ran). Retry with backoff;
+            // bounded join still caps total wait.
+            let mut attempt = 0u32;
+            let bound = loop {
+                attempt += 1;
+                let bound = bind_node_network(
+                    &handle,
+                    &settings,
+                    &relay_url,
+                    use_dht,
+                    &store_key,
+                    &cached_bootstrap,
+                    &custom_bootstrap,
+                    upnp_enabled,
+                    hidden_presence,
+                    &trust_cache, // slice2
+                );
+                if bound.0.is_some() || attempt >= 3 {
+                    break bound;
+                }
+                warn!("P2P node bind attempt {attempt} failed; retrying");
+                std::thread::sleep(std::time::Duration::from_secs(u64::from(attempt)));
+            };
+            let _ = bind_tx.send(bound);
         });
         bind_rx
     };
