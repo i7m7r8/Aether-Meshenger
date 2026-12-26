@@ -3034,11 +3034,16 @@ fn accept_contact_transition(
     // accept path (smaller-pair converge / peer-pair decline
     // binding in the book); only a marker-less redeemed
     // room entry needs the redeemed-crossed transition.
-    let crossed_redeem = state.contact_book.lock().is_ok_and(|book| {
+    // Drop the contact-book guard before the room-book lookup: a
+    // guard temporary in one `let` lives to the end of the
+    // statement, which nested contact_book -> room book.
+    let unmarked_crossed = state.contact_book.lock().is_ok_and(|book| {
         book.get(peer_id).is_some_and(|entry| {
             entry.state == ContactState::PendingOutgoing && !entry.crossed_incoming
         })
-    }) && crate::ephemeral_room_app::room_redeemed_by(state, peer_id);
+    });
+    let crossed_redeem =
+        unmarked_crossed && crate::ephemeral_room_app::room_redeemed_by(state, peer_id);
     let frame = {
         let mut book = state
             .contact_book
@@ -3188,11 +3193,15 @@ fn decline_contact_transition(state: &AppState, peer_id: &str) -> anyhow::Result
     // decline path (smaller-pair converge / peer-pair decline
     // binding in the book); only a marker-less redeemed
     // room entry needs the redeemed-crossed transition.
-    let crossed_redeem = state.contact_book.lock().is_ok_and(|book| {
+    // Drop the contact-book guard before the room-book lookup (see
+    // `accept_contact_transition`).
+    let unmarked_crossed = state.contact_book.lock().is_ok_and(|book| {
         book.get(peer_id).is_some_and(|entry| {
             entry.state == ContactState::PendingOutgoing && !entry.crossed_incoming
         })
-    }) && crate::ephemeral_room_app::room_redeemed_by(state, peer_id);
+    });
+    let crossed_redeem =
+        unmarked_crossed && crate::ephemeral_room_app::room_redeemed_by(state, peer_id);
     let frame = {
         let mut book = state
             .contact_book

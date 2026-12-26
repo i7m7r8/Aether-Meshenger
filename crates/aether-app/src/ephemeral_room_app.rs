@@ -163,49 +163,65 @@ impl RedeemConsumption {
 #[must_use]
 pub fn redeem_settled(state: &AppState, room_id: Uuid, peer: &str) -> bool {
     let now = now_millis();
-    with_book_read(state, |book| {
+    // Snapshot the room facts under the BOOK lock, then release
+    // it: the contact-book and session-alias reads below must not
+    // run under BOOK, because other paths take the contact book
+    // first and then the room book (BOOK -> contact_book here
+    // inverted that order and could deadlock).
+    let snapshot: Option<(bool, Option<(String, bool)>)> = with_book_read(state, |book| {
         let Some(record) = book
             .rooms_newest_first()
             .into_iter()
             .find(|record| record.room_id == room_id)
         else {
-            return false;
+            return (true, None);
         };
         match record.state {
-            EphemeralRoomState::Revoked => true,
-            EphemeralRoomState::Active => {
+            EphemeralRoomState::Revoked => (true, None),
+            EphemeralRoomState::Active => (
                 now >= record
                     .expires_millis
-                    .saturating_add(aether_messaging::ephemeral_room::ROOM_REDEEM_GRACE_MILLIS)
-            }
+                    .saturating_add(aether_messaging::ephemeral_room::ROOM_REDEEM_GRACE_MILLIS),
+                None,
+            ),
             EphemeralRoomState::Redeemed => {
-                let Some(redeemer) = record.redeemed_by.as_deref() else {
-                    return true;
+                let Some(redeemer) = record.redeemed_by.clone() else {
+                    return (true, None);
                 };
-                if !redeem_peer_matches(state, redeemer, peer) {
-                    return true;
-                }
-                !record.consent_live(now)
-                    || state.contact_book.lock().is_ok_and(|book| {
-                        [peer, state.session.canonical_identity(peer).as_str()]
-                            .iter()
-                            .any(|id| {
-                                matches!(
-                                book.state(id),
-                                Some(
-                                    aether_messaging::contact::ContactState::PendingIncoming
-                                        | aether_messaging::contact::ContactState::PendingOutgoing
-                                        | aether_messaging::contact::ContactState::Accepted
-                                        | aether_messaging::contact::ContactState::Declined
-                                        | aether_messaging::contact::ContactState::Blocked
-                                )
-                            )
-                            })
-                    })
+                (false, Some((redeemer, record.consent_live(now))))
             }
         }
+    });
+    let Some((settled, redeemed)) = snapshot else {
+        return false;
+    };
+    if settled {
+        return true;
+    }
+    let Some((redeemer, consent_live)) = redeemed else {
+        return false;
+    };
+    if !redeem_peer_matches(state, &redeemer, peer) {
+        return true;
+    }
+    if !consent_live {
+        return true;
+    }
+    let canonical = state.session.canonical_identity(peer);
+    state.contact_book.lock().is_ok_and(|book| {
+        [peer, canonical.as_str()].iter().any(|id| {
+            matches!(
+                book.state(id),
+                Some(
+                    aether_messaging::contact::ContactState::PendingIncoming
+                        | aether_messaging::contact::ContactState::PendingOutgoing
+                        | aether_messaging::contact::ContactState::Accepted
+                        | aether_messaging::contact::ContactState::Declined
+                        | aether_messaging::contact::ContactState::Blocked
+                )
+            )
+        })
     })
-    .unwrap_or(false)
 }
 
 /// Read-only room-book access: no store write. Repaints
@@ -960,16 +976,22 @@ fn room_pending_accept(
 /// is still unsettled (crossed `PendingOutgoing` Accept/
 /// Decline gate in `contact_presence`).
 pub fn room_redeemed_by(state: &AppState, peer: &str) -> bool {
-    with_book_read(state, |book| {
-        book.rooms_newest_first().iter().any(|record| {
-            record.consent_live(now_millis())
-                && record
-                    .redeemed_by
-                    .as_deref()
-                    .is_some_and(|redeemer| redeem_peer_matches(state, redeemer, peer))
-        })
+    let now = now_millis();
+    // Collect redeemers under BOOK, match after releasing it:
+    // `redeem_peer_matches` reads the session alias map, and
+    // holding BOOK across that read inverted the contact-book
+    // -> room-book lock order callers use.
+    let redeemers: Vec<String> = with_book_read(state, |book| {
+        book.rooms_newest_first()
+            .iter()
+            .filter(|record| record.consent_live(now))
+            .filter_map(|record| record.redeemed_by.clone())
+            .collect()
     })
-    .unwrap_or(false)
+    .unwrap_or_default();
+    redeemers
+        .iter()
+        .any(|redeemer| redeem_peer_matches(state, redeemer, peer))
 }
 
 /// Test seed: issue a room and burn it as redeemed by

@@ -2140,6 +2140,7 @@ static UI_REFRESH_ARRIVAL: Mutex<Option<Uuid>> = Mutex::new(None);
 #[expect(clippy::too_many_lines)] // one budgeted drain; splitting hurts locality
 fn drain_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
     let started = std::time::Instant::now();
+    ui_stall_mark("drain-enter");
     let mut mask = ui_refresh::normalize(UI_REFRESH_PENDING.swap(0, Ordering::AcqRel));
     let arrival = if mask & ui_refresh::ARRIVAL != 0 {
         UI_REFRESH_ARRIVAL
@@ -2156,9 +2157,10 @@ fn drain_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
     // CONTACTS/PENDING and MESSAGES/TARGETED are
     // mutually exclusive pairs handled as one step.
     macro_rules! step {
-        ($bit:expr, $body:block) => {
+        ($bit:expr, $name:literal, $body:block) => {
             if mask & $bit != 0 {
                 if started.elapsed() > std::time::Duration::from_millis(8) {
+                    ui_stall_mark("drain-yield");
                     // Yield: requeue the rest, restoring
                     // the arrival id for the trailing drain.
                     let mut mask = mask;
@@ -2204,61 +2206,63 @@ fn drain_ui_refresh(state: &Arc<AppState>, weak: &Weak<AppWindow>) {
                     return;
                 }
                 mask &= !$bit;
+                ui_stall_mark($name);
                 $body
             }
         };
     }
-    step!(ui_refresh::PRESENCE, {
+    step!(ui_refresh::PRESENCE, "drain-presence", {
         patch_all_chat_presence(&app, state);
     });
     if mask & ui_refresh::ARRIVAL != 0 {
-        step!(ui_refresh::ARRIVAL, {
+        step!(ui_refresh::ARRIVAL, "drain-arrival", {
             if let Some(conversation_id) = arrival {
                 refresh_after_message_arrival(&app, state, conversation_id);
             }
         });
     } else if mask & ui_refresh::CHATS != 0 {
-        step!(ui_refresh::CHATS, {
+        step!(ui_refresh::CHATS, "drain-chats", {
             refresh_chats(&app, state);
         });
     } else if mask & ui_refresh::CHAT_LIST != 0 {
-        step!(ui_refresh::CHAT_LIST, {
+        step!(ui_refresh::CHAT_LIST, "drain-chat-list", {
             refresh_chat_list_only(&app, state);
         });
     }
-    step!(ui_refresh::GROUPS, {
+    step!(ui_refresh::GROUPS, "drain-groups", {
         refresh_groups(&app, state);
     });
-    step!(ui_refresh::FOLDERS, {
+    step!(ui_refresh::FOLDERS, "drain-folders", {
         refresh_folder_tabs(&app, state);
     });
     if mask & ui_refresh::CONTACTS != 0 {
-        step!(ui_refresh::CONTACTS, {
+        step!(ui_refresh::CONTACTS, "drain-contacts", {
             refresh_contacts(&app, state);
         });
     } else if mask & ui_refresh::PENDING != 0 {
-        step!(ui_refresh::PENDING, {
+        step!(ui_refresh::PENDING, "drain-pending", {
             contact_presence::refresh_pending_contacts(&app, state);
         });
     }
-    step!(ui_refresh::ROOMS, {
+    step!(ui_refresh::ROOMS, "drain-rooms", {
         ephemeral_room_app::refresh_rooms(&app, state);
     });
     if mask & ui_refresh::MESSAGES != 0 {
-        step!(ui_refresh::MESSAGES, {
+        step!(ui_refresh::MESSAGES, "drain-messages", {
             refresh_messages(&app, state);
         });
     } else if mask & ui_refresh::MESSAGES_TARGETED != 0 {
-        step!(ui_refresh::MESSAGES_TARGETED, {
+        step!(ui_refresh::MESSAGES_TARGETED, "drain-messages-targeted", {
             refresh_messages_targeted(&app, state);
         });
     }
-    step!(ui_refresh::CALL, {
+    step!(ui_refresh::CALL, "drain-call", {
         sync_call_ui(&app, state);
     });
-    step!(ui_refresh::NODE_PILL, {
+    step!(ui_refresh::NODE_PILL, "drain-node-pill", {
         refresh_node_pill(&app, state);
     });
+    ui_stall_mark("drain-exit");
     let _ = mask;
     // Trailing producer posts during this drain.
     if UI_REFRESH_PENDING.load(Ordering::Acquire) != 0 {
@@ -10667,6 +10671,20 @@ pub(crate) fn crash_breadcrumb(action: &str) {
         *guard = Some((action.to_string(), now_millis()));
     }
     crash_log_append(&format!("breadcrumb {action}"));
+    // Mirror to logcat: a phone-side log capture can then show
+    // the last app action even when the app-private crash.log
+    // is unreachable (frozen screen, no adb).
+    info!("breadcrumb {action}");
+}
+
+/// Mark the UI step now running for the stall watchdog, and
+/// mirror it to logcat: an ANR report then names the step the
+/// UI thread froze in (`last=drain-…`).
+fn ui_stall_mark(action: &str) {
+    if let Ok(mut guard) = CRASH_LAST_ACTION.lock() {
+        *guard = Some((action.to_string(), now_millis()));
+    }
+    info!("ui-step {action}");
 }
 
 static CALL_BREADCRUMB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -10914,23 +10932,23 @@ fn spawn_ui_stall_watchdog() {
                         last_report.map(|at| now.saturating_sub(at)),
                     ) {
                         stall_started.get_or_insert(now.saturating_sub(age));
-                        crash_log_append_sync(
-                            &format!("ui-stall ms={age} last={}", crash_last_action()),
-                            true,
-                        );
+                        let detail = format!("ui-stall ms={age} last={}", crash_last_action());
+                        crash_log_append_sync(&detail, true);
+                        // Also on logcat so a phone-side log names
+                        // the stalled UI step.
+                        warn!("{detail}");
                         last_report = Some(now);
                     }
                     continue;
                 }
                 if let Some(started) = stall_started.take() {
-                    crash_log_append_sync(
-                        &format!(
-                            "ui-stall-recovered ms={} last={}",
-                            now.saturating_sub(started),
-                            crash_last_action()
-                        ),
-                        true,
+                    let detail = format!(
+                        "ui-stall-recovered ms={} last={}",
+                        now.saturating_sub(started),
+                        crash_last_action()
                     );
+                    crash_log_append_sync(&detail, true);
+                    warn!("{detail}");
                     last_report = None;
                 }
                 ping_outstanding.store(true, Ordering::SeqCst);
@@ -11845,6 +11863,11 @@ pub fn open_direct_chat(state: &AppState, peer_id: &str) -> anyhow::Result<Uuid>
 /// history reappear instead of stranding it, and split
 /// histories (messages in both rows) reunite in send order.
 fn heal_duplicate_direct_chats(state: &AppState, peer_id: &str) -> anyhow::Result<Option<Uuid>> {
+    // Resolve the canonical identity once, before any lock: it
+    // used to run inside the contact-book guard below, inverting
+    // the contact-book -> session lock order other paths use and
+    // risking a deadlock on the UI refresh thread.
+    let canonical_peer = state.session.canonical_identity(peer_id);
     let direct: Vec<ConversationRecord> = state
         .store
         .list_conversations()?
@@ -11852,9 +11875,10 @@ fn heal_duplicate_direct_chats(state: &AppState, peer_id: &str) -> anyhow::Resul
         .filter(|conversation| {
             conversation.kind == "direct"
                 && !conversation.is_saved_messages
-                && conversation.members.iter().any(|member| {
-                    member == peer_id || member == &state.session.canonical_identity(peer_id)
-                })
+                && conversation
+                    .members
+                    .iter()
+                    .any(|member| member == peer_id || member == &canonical_peer)
         })
         .collect();
     if direct.len() <= 1 {
@@ -11878,7 +11902,7 @@ fn heal_duplicate_direct_chats(state: &AppState, peer_id: &str) -> anyhow::Resul
         ranked.push((last.is_some(), activity, conversation));
     }
     let agreed_id = state.contact_book.lock().ok().and_then(|book| {
-        book.get(&state.session.canonical_identity(peer_id))
+        book.get(&canonical_peer)
             .or_else(|| book.get(peer_id))
             .map(|entry| entry.conversation_id.to_string())
     });
