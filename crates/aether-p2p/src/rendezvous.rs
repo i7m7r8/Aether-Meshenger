@@ -869,19 +869,16 @@ impl RendezvousDht {
         &self,
         infohash: [u8; 20],
         bound_port: u16,
-        mapped_port: Option<u16>,
+        mapped_addr: Option<std::net::SocketAddr>,
         v6_bound_port: Option<u16>,
     ) -> crate::Result<()> {
-        if mapped_port == Some(0) || v6_bound_port == Some(0) {
+        if mapped_addr.is_some_and(|addr| addr.port() == 0) || v6_bound_port == Some(0) {
             return Err(crate::P2pError::InvalidAddress(
                 "refusing to announce rendezvous with port 0".into(),
             ));
         }
-        let (ipv4_ports, ipv6_port) = crate::endpoints::announce_plan(
-            bound_port,
-            mapped_port.map(|port| std::net::SocketAddr::from((Ipv4Addr::UNSPECIFIED, port))),
-            v6_bound_port,
-        );
+        let (ipv4_ports, ipv6_port) =
+            crate::endpoints::announce_plan(bound_port, mapped_addr, v6_bound_port);
         if ipv4_ports.is_empty() && ipv6_port.is_none() {
             return Err(crate::P2pError::InvalidAddress(
                 "refusing to announce rendezvous without a proven bound port".into(),
@@ -891,13 +888,31 @@ impl RendezvousDht {
         envelope.extend_from_slice(&now_millis_i64().to_be_bytes());
         let mut entries: Vec<u8> = Vec::new();
         let mut count = 0u8;
-        for ip in crate::discovery::local_ipv4_addrs() {
-            for port in &ipv4_ports {
-                entries.push(4);
-                entries.extend_from_slice(&ip.octets());
-                entries.extend_from_slice(&port.to_be_bytes());
-                count = count.saturating_add(1);
+        // Exact addresses only: local IPs at the bound
+        // port, plus the exact mapped (public) address.
+        // The old local-IP x every-port cross product
+        // announced Franken LAN_IP:mapped_port and never
+        // the public endpoint (DHT stored source IP
+        // implicitly; Nostr relays do not), so a CGNAT
+        // peer announced zero usable candidates.
+        let mut v4_entries: Vec<std::net::SocketAddrV4> = Vec::new();
+        if ipv4_ports.contains(&bound_port) {
+            for ip in crate::discovery::local_ipv4_addrs() {
+                v4_entries.push(std::net::SocketAddrV4::new(ip, bound_port));
             }
+        }
+        if let Some(mapped) = mapped_addr
+            && let std::net::SocketAddr::V4(mapped_v4) = mapped
+            && !mapped_v4.ip().is_unspecified()
+            && !v4_entries.contains(&mapped_v4)
+        {
+            v4_entries.push(mapped_v4);
+        }
+        for addr in v4_entries {
+            entries.push(4);
+            entries.extend_from_slice(&addr.ip().octets());
+            entries.extend_from_slice(&addr.port().to_be_bytes());
+            count = count.saturating_add(1);
         }
         if let Some(port) = ipv6_port {
             for ip in crate::discovery::local_ipv6_addrs() {

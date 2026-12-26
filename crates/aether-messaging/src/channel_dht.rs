@@ -304,13 +304,13 @@ mod tests {
                 .await
                 .unwrap();
             assert!(receipt.stored_at > 0);
-            // Exact record geometry: ceil(bytes/1000) chunks +
+            // Exact record geometry: ceil(bytes/8192) chunks +
             // 1 manifest, nothing else touches the DHT.
             let descriptor =
                 SignedChannelDescriptor::sign(&meta(ChannelVisibility::Public), &owner, NOW)
                     .unwrap();
             let chunks = descriptor.to_bytes().len().div_ceil(8192);
-            assert_eq!(chunks, 7, "descriptor geometry changed; recount");
+            assert_eq!(chunks, 1, "descriptor geometry changed; recount");
             let stats = store.stats();
             assert_eq!(stats.puts, (chunks + 1) as u64);
             assert_eq!(stats.stored_puts, (chunks + 1) as u64);

@@ -1169,7 +1169,7 @@ mod tests {
             true,
         )
         .expect("discovery builds");
-        assert!(discovery.bootstrap_nodes().is_empty());
+        assert_eq!(discovery.bootstrap_nodes(), [] as [String; 0]);
         assert!(discovery.listen_only());
         assert!(discovery.diagnostics().listen_only);
         let data =
@@ -1197,7 +1197,7 @@ mod tests {
             false,
         )
         .expect("discovery builds");
-        assert!(discovery.bootstrap_nodes().is_empty());
+        assert_eq!(discovery.bootstrap_nodes(), [] as [String; 0]);
         discovery.set_listen_only(true);
         let data =
             EndpointData::from_iter(crate::endpoints::transport_addrs(&["103.234.202.15:42420"

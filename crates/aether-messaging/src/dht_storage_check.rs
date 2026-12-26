@@ -934,7 +934,7 @@ mod tests {
         let summary = summarise(&entries, &book);
         assert_eq!(summary.at_risk, 1);
         assert_eq!(summary.total_reseeds, 3);
-        assert!(health_summary(&summary, false).contains("2 nodes"));
+        assert!(health_summary(&summary, false).contains("2 relays"));
         assert!(health_summary(&summary, true).contains("ঝুঁকিতে"));
         assert!(health_summary(&StorageHealthSummary::default(), false).contains("no waiting"));
     }

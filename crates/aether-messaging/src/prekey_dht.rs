@@ -120,7 +120,7 @@ pub async fn announce_rendezvous_candidates(
     fingerprint_hex: &str,
     purpose: RendezvousPurpose,
     bound_port: u16,
-    mapped_port: Option<u16>,
+    mapped_addr: Option<std::net::SocketAddr>,
     v6_bound_port: Option<u16>,
     now_millis: u64,
 ) -> Result<Vec<u64>> {
@@ -134,7 +134,7 @@ pub async fn announce_rendezvous_candidates(
         // epoch as current minutes later. The returned epoch
         // list stays honest about what actually stored.
         match dht
-            .announce_candidates(infohash, bound_port, mapped_port, v6_bound_port)
+            .announce_candidates(infohash, bound_port, mapped_addr, v6_bound_port)
             .await
         {
             // dial-p0

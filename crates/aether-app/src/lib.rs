@@ -21806,7 +21806,14 @@ async fn setup_call_media(
         ));
     }
     if let Ok(mut guard) = state.media_pipeline.lock() {
-        *guard = Some(pipeline);
+        // Stop the replaced pipeline: dropping its Arc
+        // does not stop capture threads (they hold their
+        // own Arc), so a second setup left two mic
+        // claims running and the old one never released.
+        if let Some(old) = guard.replace(pipeline) {
+            old.set_media_tap(None);
+            old.stop();
+        }
     }
     apply_call_media_gate(state); // slice6-falsify-fix
     Ok((pc, warm_offer, warm_rx))
@@ -30854,35 +30861,49 @@ async fn housekeeping_task(state: Arc<AppState>, node: Arc<Node>, weak: Weak<App
         // event-loop closure twice a second for the life of
         // the process just to discover the call page is not
         // showing — a permanent UI wakeup storm at idle.
-        let call_live = state.call.lock().is_ok_and(|guard| guard.is_some())
-            || group_call_app::group_call_live(&state);
+        // Terminal Failed/Ended session stays stored for
+        // the outcome screen; gating on is_some() kept
+        // preview/ring posts running forever after a
+        // failed call (touch starvation on call page).
+        let call_live = has_live_call(&state) || group_call_app::group_call_live(&state);
         let full_preview = call_live
             && (remote_frame_arrived || now.saturating_sub(last_call_preview_millis) >= 500);
         // Ring/spotlight repaint between video refreshes so
         // audio-only group calls still pulse with voices.
-        let ring_tick = !full_preview
-            && (group_call_app::group_call_live(&state)
-                || state.call.lock().is_ok_and(|guard| guard.is_some()))
-            && now.saturating_sub(last_group_ring_millis) >= 120;
+        let ring_tick =
+            !full_preview && call_live && now.saturating_sub(last_group_ring_millis) >= 120;
         if full_preview || ring_tick {
             if full_preview {
                 last_call_preview_millis = now;
             }
             last_group_ring_millis = now;
-            let weak = weak.clone();
-            let state_clone = state.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(app) = weak.upgrade()
-                    && app.get_current_page() == "call"
-                {
-                    if full_preview {
-                        refresh_call_video(&app, &state_clone);
-                    } else {
-                        refresh_group_rings(&app, &state_clone);
+            // Single-flight: if a preview closure is still
+            // queued/running, drop this post instead of
+            // queueing stale PNG work ahead of touch.
+            static PREVIEW_IN_FLIGHT: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            if PREVIEW_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+                // dropped; next tick repaints newest frame
+            } else {
+                let weak = weak.clone();
+                let state_clone = state.clone();
+                let posted = slint::invoke_from_event_loop(move || {
+                    PREVIEW_IN_FLIGHT.store(false, Ordering::SeqCst);
+                    if let Some(app) = weak.upgrade()
+                        && app.get_current_page() == "call"
+                    {
+                        if full_preview {
+                            refresh_call_video(&app, &state_clone);
+                        } else {
+                            refresh_group_rings(&app, &state_clone);
+                        }
+                        refresh_call_coach(&app, &state_clone);
                     }
-                    refresh_call_coach(&app, &state_clone);
+                });
+                if posted.is_err() {
+                    PREVIEW_IN_FLIGHT.store(false, Ordering::SeqCst);
                 }
-            });
+            }
         }
         // Voice-note timer: while a recording runs, show the
         // elapsed time (no duration limit; updated here, once a
@@ -38775,7 +38796,16 @@ fn slice12_sync_call_platform(app: &AppWindow, state: &Arc<AppState>) {
                     },
                 );
             }
-            CallPlatformEvent::Hangup { .. } => end_call_locally(state),
+            CallPlatformEvent::Hangup { .. } => {
+                // Same UI-thread rule as on_end_call.
+                let state_for_work = state.clone();
+                let state_for_done = state.clone();
+                run_in_background(
+                    app.as_weak(),
+                    move || end_call_locally(&state_for_work),
+                    move |app, ()| sync_call_ui(app, &state_for_done),
+                );
+            }
             CallPlatformEvent::MuteToggle { .. } => toggle_mute_locally(state),
             CallPlatformEvent::Hold { .. } => set_hold_locally(state, true),
             CallPlatformEvent::Unhold { .. } => set_hold_locally(state, false),
@@ -39493,12 +39523,23 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
     let weak = app.as_weak();
     let state_clone = state.clone();
     app.on_end_call(move || {
-        // slice12: shared with shade/PiP/Telecom hangup.
-        end_call_locally(&state_clone);
+        // End-call cleanup (pipeline stop, history store
+        // writes, JNI audio/service restore) must not run
+        // on the UI thread: a wedged lock/JNI there froze
+        // touch on both phones after a failed call.
         if let Some(app) = weak.upgrade() {
             app.set_incoming_call(false);
-            sync_call_ui(&app, &state_clone);
         }
+        let state_for_work = state_clone.clone();
+        let state_for_done = state_clone.clone();
+        run_in_background(
+            weak.clone(),
+            move || end_call_locally(&state_for_work),
+            move |app, ()| {
+                app.set_incoming_call(false);
+                sync_call_ui(app, &state_for_done);
+            },
+        );
     });
 
     let weak = app.as_weak();
@@ -41661,7 +41702,21 @@ fn spawn_ice_forwarder(
                 // by WebRTC, so one dial failure here used
                 // to mean ICE never completes.
                 for attempt in 0..3u32 {
-                    if state.send_envelope_async(addr, &bytes).await {
+                    // ICE is call signalling: the generic
+                    // funnel labels Messaging, and the
+                    // receiver drops sealed signalling on
+                    // Messaging pre-decrypt — every trickled
+                    // candidate was discarded.
+                    if state
+                        .send_envelope_async_outcome_with(
+                            addr,
+                            &bytes,
+                            aether_p2p::ChannelPurpose::CallSignalling,
+                            aether_p2p::DialIntent::User,
+                        )
+                        .await
+                        == SendOutcome::Sent
+                    {
                         break;
                     }
                     if attempt < 2 {

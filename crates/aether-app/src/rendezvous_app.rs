@@ -952,7 +952,7 @@ pub fn tick(state: &Arc<AppState>, node: &Node, schedule: &NodeSchedule) {
     // may be 0 (unproven): never index the list, never
     // invent the canonical port.
     let bound_port = node.bound_port();
-    let mapped_port = node.mapped_addr().map(|addr| addr.port());
+    let mapped_port = node.mapped_addr();
     let v6_bound_port = node.v6_bound_port();
     let (mut ports, _) = node.announce_plan();
     if let Some(v6) = v6_bound_port

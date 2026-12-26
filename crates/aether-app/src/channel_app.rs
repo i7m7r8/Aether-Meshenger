@@ -239,25 +239,25 @@ pub fn note_join_approved(store: &Store, channel_id: &str, local_peer: &str) -> 
 pub fn descriptor_publish_line(public: bool, stored_at: Option<u32>, bn: bool) -> String {
     match (public, stored_at, bn) {
         (false, _, true) => {
-            "প্রাইভেট চ্যানেল: DHT-তে কিছুই প্রকাশ করা হয় না। আগের পাবলিক বর্ণনা থাকলে তা মেয়াদ শেষে (সর্বোচ্চ ২ দিন) অকার্যকর হবে।"
+            "প্রাইভেট চ্যানেল: Nostr রিলেতে কিছুই প্রকাশ করা হয় না। আগের পাবলিক বর্ণনা থাকলে তা মেয়াদ শেষে (সর্বোচ্চ ২ দিন) অকার্যকর হবে।"
                 .to_string()
         }
         (false, _, false) => {
-            "Private channel: nothing is published to the DHT. Any earlier public descriptor stops working at expiry (within 2 days)."
+            "Private channel: nothing is published to Nostr relays. Any earlier public descriptor stops working at expiry (within 2 days)."
                 .to_string()
         }
         (true, Some(stored_at), true) if stored_at > 0 => format!(
-            "পাবলিক বর্ণনা DHT-তে প্রকাশিত ({stored_at}টি নোডে সংরক্ষিত)। লিংক/QR থাকলে যে কেউ চ্যানেলটি খুঁজে যোগদানের অনুরোধ পাঠাতে পারবেন; কোনো ডিরেক্টরি বা গ্লোবাল সার্চ নেই।"
+            "পাবলিক বর্ণনা Nostr রিলেতে প্রকাশিত ({stored_at}টি রিলেতে সংরক্ষিত)। লিংক/QR থাকলে যে কেউ চ্যানেলটি খুঁজে যোগদানের অনুরোধ পাঠাতে পারবেন; কোনো ডিরেক্টরি বা গ্লোবাল সার্চ নেই।"
         ),
         (true, Some(stored_at), false) if stored_at > 0 => format!(
-            "Public descriptor published to the DHT (stored at {stored_at} nodes). Anyone with the link/QR can find the channel and request to join; there is no directory or global search."
+            "Public descriptor published to Nostr relays (stored on {stored_at} relays). Anyone with the link/QR can find the channel and request to join; there is no directory or global search."
         ),
         (true, _, true) => {
-            "পাবলিক বর্ণনা এখনো DHT-তে পৌঁছায়নি — অনলাইনে থাকলে আবার চেষ্টা হবে। ততক্ষণ লিংক/QR দিয়েই যোগদান চলবে।"
+            "পাবলিক বর্ণনা এখনো Nostr রিলেতে পৌঁছায়নি — অনলাইনে থাকলে আবার চেষ্টা হবে। ততক্ষণ লিংক/QR দিয়েই যোগদান চলবে।"
                 .to_string()
         }
         (true, _, false) => {
-            "Public descriptor has not reached the DHT yet — it retries while you are online. Joining by link/QR still works meanwhile."
+            "Public descriptor has not reached Nostr relays yet — it retries while you are online. Joining by link/QR still works meanwhile."
                 .to_string()
         }
     }
@@ -430,10 +430,10 @@ mod tests {
     #[test]
     fn descriptor_publish_line_is_honest_en_bn() {
         let en = descriptor_publish_line(true, Some(4), false);
-        assert!(en.contains("stored at 4 nodes"));
+        assert!(en.contains("stored on 4 relays"));
         assert!(en.contains("no directory or global search"));
         let bn = descriptor_publish_line(true, Some(4), true);
-        assert!(bn.contains("4টি নোডে"));
+        assert!(bn.contains("4টি রিলেতে"));
         assert!(bn.contains("গ্লোবাল সার্চ নেই"));
         // Stored nowhere never reads as published.
         assert!(descriptor_publish_line(true, Some(0), false).contains("not reached"));

@@ -480,7 +480,11 @@ impl NostrPool {
             let mut gates = self.connect_gates.lock().expect("connect gates mutex");
             Arc::clone(gates.entry(url.to_owned()).or_default())
         };
-        let _guard = gate.lock().await;
+        // Bounded: a queue of pollers behind one wedged
+        // connect must not chain past each caller's budget.
+        let Ok(_guard) = tokio::time::timeout_at(deadline, gate.lock()).await else {
+            return None;
+        };
         if let Some(conn) = self.live_conn(url) {
             return Some(conn);
         }
@@ -519,20 +523,27 @@ impl NostrPool {
                 tokio::select! {
                     text = rx.recv() => {
                         let Some(text) = text else { break };
-                        if write
-                            .send(tokio_websockets::Message::text(text))
-                            .await
-                            .is_err()
-                        {
+                        if !matches!(
+                            tokio::time::timeout(
+                                Duration::from_secs(5),
+                                write.send(tokio_websockets::Message::text(text)),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
                             break;
                         }
                     }
                     () = tokio::time::sleep(PING_INTERVAL) => {
                         if !writer_alive.load(Ordering::Relaxed)
-                            || write
-                                .send(tokio_websockets::Message::ping(Vec::new()))
-                                .await
-                                .is_err()
+                            || !matches!(
+                                tokio::time::timeout(
+                                    Duration::from_secs(5),
+                                    write.send(tokio_websockets::Message::ping(Vec::new())),
+                                )
+                                .await,
+                                Ok(Ok(()))
+                            )
                         {
                             break;
                         }
@@ -571,7 +582,7 @@ impl NostrPool {
                         if let Some(sub) = parts[1].as_str() {
                             let sender = subs.lock().expect("subs mutex").get(sub).cloned();
                             if let Some(sender) = sender {
-                                let _ = sender.send(RelayMsg::Event(parts[2].clone())).await;
+                                let _ = sender.try_send(RelayMsg::Event(parts[2].clone()));
                             }
                         }
                     }
@@ -583,7 +594,7 @@ impl NostrPool {
                         if let Some(sub) = parts[1].as_str() {
                             let sender = subs.lock().expect("subs mutex").get(sub).cloned();
                             if let Some(sender) = sender {
-                                let _ = sender.send(RelayMsg::Eose).await;
+                                let _ = sender.try_send(RelayMsg::Eose);
                             }
                         }
                     }
@@ -591,7 +602,7 @@ impl NostrPool {
                         if let Some(sub) = parts[1].as_str() {
                             let sender = subs.lock().expect("subs mutex").get(sub).cloned();
                             if let Some(sender) = sender {
-                                let _ = sender.send(RelayMsg::Closed).await;
+                                let _ = sender.try_send(RelayMsg::Closed);
                             }
                         }
                     }
@@ -670,7 +681,10 @@ impl NostrPool {
                         .lock()
                         .expect("pending mutex")
                         .push(Arc::clone(&conn));
-                    if conn.tx.send(frame).await.is_err() {
+                    if !matches!(
+                        tokio::time::timeout_at(deadline, conn.tx.send(frame)).await,
+                        Ok(Ok(()))
+                    ) {
                         conn.oks.lock().expect("oks mutex").remove(&id);
                         return None;
                     }
@@ -688,7 +702,7 @@ impl NostrPool {
             .min(self.relays.len());
         let mut ok_count = 0usize;
         let mut resolved = 0usize;
-        while let Some(result) = attempts.next().await {
+        while let Ok(Some(result)) = tokio::time::timeout_at(deadline, attempts.next()).await {
             resolved += 1;
             if result.is_some() {
                 ok_count += 1;
@@ -755,7 +769,10 @@ impl NostrPool {
                         "limit": limit,
                     });
                     let req = serde_json::json!(["REQ", sub, filter]).to_string();
-                    if conn.tx.send(req).await.is_err() {
+                    if !matches!(
+                        tokio::time::timeout_at(deadline, conn.tx.send(req)).await,
+                        Ok(Ok(()))
+                    ) {
                         conn.subs.lock().expect("subs mutex").remove(&sub);
                         return None;
                     }
@@ -776,7 +793,7 @@ impl NostrPool {
                         }
                     }
                     let close = serde_json::json!(["CLOSE", sub]).to_string();
-                    let _ = conn.tx.send(close).await;
+                    let _ = conn.tx.try_send(close);
                     conn.subs.lock().expect("subs mutex").remove(&sub);
                     Some((events, eose))
                 }
@@ -788,7 +805,7 @@ impl NostrPool {
         };
         let needed = quorum(self.relays.len());
         let mut resolved = 0usize;
-        while let Some(result) = attempts.next().await {
+        while let Ok(Some(result)) = tokio::time::timeout_at(deadline, attempts.next()).await {
             resolved += 1;
             if let Some((events, eose)) = result {
                 outcome.events.extend(events);

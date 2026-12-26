@@ -103,7 +103,7 @@ fn prune_pending_joins(pending: Vec<PendingJoin>, now_millis: u64) -> Vec<Pendin
 /// Outcome of one publish attempt, for honest UI copy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PublishOutcome {
-    /// Stored at this many DHT nodes (0 = reached nobody).
+    /// Stored at this many Nostr relays (0 = reached nobody).
     Published(u32),
     /// Private channel: nothing published, by design.
     Private,
@@ -236,7 +236,7 @@ pub async fn publish_owned_public(state: &Arc<AppState>, dht: &dyn DhtRecordStor
                 );
                 ledger_dirty = true;
                 info!(
-                    "channel descriptor published for {channel_id} (stored at {} nodes)",
+                    "channel descriptor published for {channel_id} (stored on {} relays)",
                     receipt.stored_at
                 );
             }
@@ -393,7 +393,7 @@ pub fn flush_pending_joins(state: &AppState) {
 }
 
 /// Join a public channel from its link: fetch + verify the
-/// signed descriptor from the DHT, seed local state, pin the
+/// signed descriptor from Nostr relays, seed local state, pin the
 /// owner identity (TOFU, unverified), queue the join request
 /// and start the owner session. Returns an honest EN status
 /// line for the log; the placeholder channel row is the
@@ -546,9 +546,13 @@ mod tests {
         assert!(
             PublishOutcome::Published(3)
                 .line(false)
-                .contains("stored at 3 nodes")
+                .contains("stored on 3 relays")
         );
-        assert!(PublishOutcome::Published(3).line(true).contains("3টি নোডে"));
+        assert!(
+            PublishOutcome::Published(3)
+                .line(true)
+                .contains("3টি রিলেতে")
+        );
         assert!(
             PublishOutcome::Private
                 .line(false)

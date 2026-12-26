@@ -2992,19 +2992,19 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn past_legacy_cap_chains_segment_manifests() {
-        // ~300 KiB: past the old 64 KiB cap and past one
-        // segment, so the chain has multiple links.
-        let payload: Vec<u8> = (0..300_000usize)
+        // ~3 MiB: past the old 64 KiB cap and past one
+        // 1 MiB segment, so the chain has multiple links.
+        let payload: Vec<u8> = (0..3_000_000usize)
             .map(|i| u8::try_from(i % 251).unwrap())
             .collect();
         let sealed = seal(&payload);
         assert!(sealed.manifest.is_chained());
         assert!(sealed.manifest.is_structurally_valid());
-        assert_eq!(sealed.manifest.payload_len, 300_000);
+        assert_eq!(sealed.manifest.payload_len, 3_000_000);
         assert_eq!(sealed.segments.len(), 3);
         assert_eq!(
             sealed.manifest.segment_count,
-            u32::try_from(mailbox_segment_count(300_000)).unwrap()
+            u32::try_from(mailbox_segment_count(3_000_000)).unwrap()
         );
         assert_eq!(
             sealed.chunks.len() as u64,
@@ -3137,7 +3137,7 @@ mod tests {
 
     #[test]
     fn streaming_reader_segments_bounded() {
-        let payload = vec![3u8; 300_000];
+        let payload = vec![3u8; 3_000_000];
         let mut reader = std::io::Cursor::new(payload.clone());
         let mut segments = Vec::new();
         while let Some(segment) = read_up_to(&mut reader, SEGMENT_PLAINTEXT_BYTES).unwrap() {
