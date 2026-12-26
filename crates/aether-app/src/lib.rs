@@ -45687,10 +45687,11 @@ fn init_app(app: &AppWindow, startup: Startup) {
     // not need the node task), so contact delivery is
     // never gated on node startup.
     {
-        let state = state.clone();
-        state.runtime.spawn(async move {
+        let tick_state = state.clone();
+        let runtime = state.runtime.handle().clone();
+        runtime.spawn(async move {
             loop {
-                first_contact_app::tick(&state);
+                first_contact_app::tick(&tick_state);
                 tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             }
         });
