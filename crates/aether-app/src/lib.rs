@@ -19798,6 +19798,7 @@ struct Startup {
     node: Option<Node>,
     /// Node-task request channel receiver, handed to the node task.
     node_rx: tokio::sync::mpsc::Receiver<NodeRequest>,
+    late_bind_rx: Option<std::sync::mpsc::Receiver<(Option<Node>, String)>>,
 }
 
 fn init_logging() {
@@ -20708,19 +20709,23 @@ fn startup_with_store(
     // reopen — on the busy shell forever. On timeout the
     // app starts offline and messages queue; the detached
     // bind thread's late result is dropped unsent.
-    let (node, status_text) = match bind_rx.recv_timeout(STARTUP_BIND_TIMEOUT) {
-        Ok(bound) => bound,
+    let (node, status_text, late_bind_rx) = match bind_rx.recv_timeout(STARTUP_BIND_TIMEOUT) {
+        Ok(bound) => (bound.0, bound.1, None),
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            warn!("P2P node bind exceeded {STARTUP_BIND_TIMEOUT:?}; starting offline");
+            warn!(
+                "P2P node bind exceeded {STARTUP_BIND_TIMEOUT:?}; starting offline, late bind will be adopted"
+            );
             crash_breadcrumb("startup-bind-timeout");
             (
                 None,
                 "Offline — P2P bind timed out, messages will queue".to_string(),
+                Some(bind_rx),
             )
         }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => (
             None,
             "Offline — P2P bind failed, messages will queue".to_string(),
+            None,
         ),
     };
     // slice1 (V7 P0): register the live pkarr discovery
@@ -20949,6 +20954,7 @@ fn startup_with_store(
         settings,
         node,
         node_rx,
+        late_bind_rx,
     })
 }
 
@@ -29880,20 +29886,6 @@ async fn node_task(
     let mut rx_open = true;
     let mut housekeeping =
         tokio::spawn(housekeeping_task(state.clone(), node.clone(), weak.clone()));
-    // First-contact tick on its own loop: it used to ride
-    // poll_call inside housekeeping, so one wedged
-    // housekeeping await (relay/call tick) starved inbox
-    // poll + deposit creation indefinitely. tick() is
-    // throttled/coalesced inside, so a 2s cadence is cheap.
-    {
-        let state = state.clone();
-        tokio::spawn(async move {
-            loop {
-                first_contact_app::tick(&state);
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-            }
-        });
-    }
     loop {
         // Drain pending send requests first, each in its own
         // task: sends/handshakes/lookups/deposits run in
@@ -45690,6 +45682,43 @@ fn init_app(app: &AppWindow, startup: Startup) {
     // polls for incoming frames, and serves send requests from
     // the UI. Sessions for already-known peers are established
     // eagerly so the first message needs no setup round-trip.
+    // First-contact tick outside node: runs even when
+    // bind failed/timed out (deposit/inbox via relays do
+    // not need the node task), so contact delivery is
+    // never gated on node startup.
+    {
+        let state = state.clone();
+        state.runtime.spawn(async move {
+            loop {
+                first_contact_app::tick(&state);
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        });
+    }
+    let node_rx = Arc::new(tokio::sync::Mutex::new(startup.node_rx));
+    if startup.node.is_none()
+        && let Some(late_rx) = startup.late_bind_rx
+    {
+        // Late bind adopter: bind finishing after the
+        // startup timeout is adopted, not dropped.
+        let state = state.clone();
+        let weak = app.as_weak();
+        let node_rx = Arc::clone(&node_rx);
+        std::thread::spawn(move || {
+            if let Ok((Some(node), _status)) = late_rx.recv() {
+                if let Some(discovery) = node.dht_discovery().cloned() {
+                    contact_presence::register_shared_discovery(discovery);
+                }
+                state.runtime.spawn(node_supervisor(
+                    state.clone(),
+                    Arc::new(node),
+                    node_rx,
+                    weak,
+                ));
+                crash_breadcrumb("startup-bind-adopted");
+            }
+        });
+    }
     if let Some(node) = startup.node {
         let known: Vec<String> = state
             .known_peers
@@ -45706,7 +45735,7 @@ fn init_app(app: &AppWindow, startup: Startup) {
         state.runtime.spawn(node_supervisor(
             state_clone,
             Arc::new(node),
-            Arc::new(tokio::sync::Mutex::new(startup.node_rx)),
+            Arc::clone(&node_rx),
             weak,
         ));
         // Eager session establishment can block per peer (a

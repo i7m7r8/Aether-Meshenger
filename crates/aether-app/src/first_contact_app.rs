@@ -193,6 +193,7 @@ pub(crate) struct FirstContactState {
     // wedge round_running=true and silence inbox poll).
     round_generation: AtomicU64,
     round_started_millis: AtomicU64,
+    round_heartbeat_millis: AtomicU64,
     last_no_dht_warn_millis: AtomicU64,
     // urgent-rx: identity/membership publish failure
     // backoff (a stored-nowhere 14-chunk publish must not
@@ -2132,13 +2133,23 @@ fn start_round(state: &Arc<AppState>, priority: RoundPriority) {
     let now = now_millis();
     if request_round_start(fc, fc.round_running.swap(true, Ordering::SeqCst), priority)
         == RoundStart::CoalesceUrgent
-        && !round_stale(fc.round_started_millis.load(Ordering::SeqCst), now)
+        && !round_stale(
+            fc.round_heartbeat_millis
+                .load(Ordering::SeqCst)
+                .max(fc.round_started_millis.load(Ordering::SeqCst)),
+            now,
+        )
     {
         fc.round_coalesced.fetch_add(1, Ordering::SeqCst);
         return;
     }
     if fc.round_running.load(Ordering::SeqCst)
-        && round_stale(fc.round_started_millis.load(Ordering::SeqCst), now)
+        && round_stale(
+            fc.round_heartbeat_millis
+                .load(Ordering::SeqCst)
+                .max(fc.round_started_millis.load(Ordering::SeqCst)),
+            now,
+        )
     {
         // A round wedged past every phase bound (blocking
         // sync work inside an async phase defeats the
@@ -2817,6 +2828,8 @@ async fn round_with(
     // activating sender urgency; deposit-urgent rounds retain
     // their poll-then-deposit ordering and retry path.
     for name in round_order(priority).iter().copied() {
+        fc.round_heartbeat_millis
+            .store(now_millis(), Ordering::SeqCst);
         let timed_out = match name {
             "identity_record" => tokio::time::timeout(
                 Duration::from_secs(60),

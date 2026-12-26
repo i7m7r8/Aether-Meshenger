@@ -333,7 +333,7 @@ struct RelayHealth {
 struct RelayConn {
     tx: mpsc::Sender<String>,
     subs: Arc<Mutex<HashMap<String, mpsc::Sender<RelayMsg>>>>,
-    oks: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    oks: Arc<Mutex<HashMap<String, Vec<oneshot::Sender<bool>>>>>,
     /// False once reader or writer exits; `conn` never
     /// hands out a conn whose tasks are gone.
     alive: Arc<AtomicBool>,
@@ -522,7 +522,7 @@ impl NostrPool {
         let (tx, mut rx) = mpsc::channel::<String>(256);
         let subs: Arc<Mutex<HashMap<String, mpsc::Sender<RelayMsg>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let oks: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>> =
+        let oks: Arc<Mutex<HashMap<String, Vec<oneshot::Sender<bool>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let alive = Arc::new(AtomicBool::new(true));
         let generation = health.conn_gen.fetch_add(1, Ordering::Relaxed) + 1;
@@ -632,9 +632,11 @@ impl NostrPool {
                                     .last_success_secs
                                     .store(now_secs(), Ordering::Relaxed);
                             }
-                            let waiter = oks.lock().expect("oks mutex").remove(id);
-                            if let Some(waiter) = waiter {
-                                let _ = waiter.send(accepted);
+                            let waiters = oks.lock().expect("oks mutex").remove(id);
+                            if let Some(waiters) = waiters {
+                                for waiter in waiters {
+                                    let _ = waiter.send(accepted);
+                                }
                             }
                         }
                     }
@@ -690,10 +692,15 @@ impl NostrPool {
                 async move {
                     let conn = self.conn(url, deadline).await?;
                     let (waiter_tx, waiter_rx) = oneshot::channel();
+                    // Duplicate publish of same event id
+                    // must not overwrite another attempt's
+                    // waiter (its OK would be lost).
                     conn.oks
                         .lock()
                         .expect("oks mutex")
-                        .insert(id.clone(), waiter_tx);
+                        .entry(id.clone())
+                        .or_default()
+                        .push(waiter_tx);
                     pending
                         .lock()
                         .expect("pending mutex")
@@ -702,13 +709,17 @@ impl NostrPool {
                         tokio::time::timeout_at(deadline, conn.tx.send(frame)).await,
                         Ok(Ok(()))
                     ) {
-                        conn.oks.lock().expect("oks mutex").remove(&id);
+                        if let Some(waiters) = conn.oks.lock().expect("oks mutex").get_mut(&id) {
+                            waiters.retain(|w| !w.is_closed());
+                        }
                         return None;
                     }
                     if tokio::time::timeout_at(deadline, waiter_rx).await == Ok(Ok(true)) {
                         Some(())
                     } else {
-                        conn.oks.lock().expect("oks mutex").remove(&id);
+                        if let Some(waiters) = conn.oks.lock().expect("oks mutex").get_mut(&id) {
+                            waiters.retain(|w| !w.is_closed());
+                        }
                         None
                     }
                 }
