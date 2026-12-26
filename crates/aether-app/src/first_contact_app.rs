@@ -2167,124 +2167,134 @@ fn start_round(state: &Arc<AppState>, priority: RoundPriority) {
     fc.last_round_millis.store(now, Ordering::SeqCst);
     let state = Arc::clone(state);
     let runtime = state.runtime.handle().clone();
-    runtime.spawn(async move {
-        // urgent-rx: panic guard — Drop resets round_running
-        // even if round() panics (generation-checked).
-        struct RoundGuard(u64);
-        impl Drop for RoundGuard {
-            fn drop(&mut self) {
-                let fc = global_fc();
-                if fc.round_generation.load(Ordering::SeqCst) == self.0 {
-                    fc.round_running.store(false, Ordering::SeqCst);
-                }
-            }
+    runtime.spawn(run_round_task(state, priority, generation));
+}
+
+/// urgent-rx: panic guard — Drop resets round_running
+/// even if round() panics (generation-checked).
+struct RoundGuard(u64);
+
+impl Drop for RoundGuard {
+    fn drop(&mut self) {
+        let fc = global_fc();
+        if fc.round_generation.load(Ordering::SeqCst) == self.0 {
+            fc.round_running.store(false, Ordering::SeqCst);
         }
-        let _guard = RoundGuard(generation);
-        let mut priority = priority;
-        // Bound consecutive urgent re-runs: a deposit that
-        // keeps deferring (or no DHT client at all, which
-        // re-flags urgent in `round`/`deposit_retry_round`)
-        // otherwise loops this task forever at the retry
-        // cadence, holding `round_running` and refreshing
-        // the round stamps so neither stale detection nor
-        // the tick cadence ever takes over. Each re-run
-        // already includes the 12x3 s deposit retries, so
-        // three cover the in-flight marker many times over;
-        // past that the cadence round (which also drives
-        // deposits) and the resend tick own the retry.
-        let mut urgent_reruns = 0u8;
-        loop {
-            round(&state, priority).await;
-            let deposit_urgent = take_deposit_urgent(fc);
-            // Honor a coalesced wake before any slow publish.
-            // Deposit urgency still outranks wake urgency and
-            // retains the established sender retry semantics.
+    }
+}
+
+async fn run_round_task(state: Arc<AppState>, priority: RoundPriority, generation: u64) {
+    let fc = global_fc();
+    // urgent-rx: panic guard — Drop resets round_running
+    // even if round() panics (generation-checked).
+    let _guard = RoundGuard(generation);
+    let mut priority = priority;
+    // Bound consecutive urgent re-runs: a deposit that
+    // keeps deferring (or no DHT client at all, which
+    // re-flags urgent in `round`/`deposit_retry_round`)
+    // otherwise loops this task forever at the retry
+    // cadence, holding `round_running` and refreshing
+    // the round stamps so neither stale detection nor
+    // the tick cadence ever takes over. Each re-run
+    // already includes the 12x3 s deposit retries, so
+    // three cover the in-flight marker many times over;
+    // past that the cadence round (which also drives
+    // deposits) and the resend tick own the retry.
+    let mut urgent_reruns = 0u8;
+    loop {
+        round(&state, priority).await;
+        let deposit_urgent = take_deposit_urgent(fc);
+        // Honor a coalesced wake before any slow publish.
+        // Deposit urgency still outranks wake urgency and
+        // retains the established sender retry semantics.
+        if urgent_reruns < 3
+            && let Some(poll_priority) = take_pending_poll_priority(fc)
+        {
+            urgent_reruns = urgent_reruns.saturating_add(1);
+            priority = if deposit_urgent {
+                RoundPriority::DepositUrgent
+            } else {
+                poll_priority
+            };
+            fc.round_started_millis
+                .store(now_millis(), Ordering::SeqCst);
+            fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
+            continue;
+        }
+        if !deposit_urgent {
+            break;
+        }
+        // slice2 sender: an urgent flag raised mid-round
+        // is usually a deposit deferred behind a direct
+        // handshake. Re-running the FULL round put the
+        // inbox poll, pending Responds and maintenance
+        // (minutes of bounded phases) between deposit
+        // attempts, while the 15 s resend tick kept
+        // re-dialling and re-marking the handshake
+        // in flight — the deposit phase could phase-lock
+        // behind the dial forever and Pending never
+        // moved, even though room/group queue flushes
+        // retry on their own short cadence. Retry the
+        // deposits phase alone on a short cadence first
+        // (bounded; covers the 30 s in-flight marker),
+        // then fall through to the full urgent re-run.
+        let deposit_still_urgent = deposit_retry_burst(&state, fc).await;
+        if !deposit_still_urgent && !fc.deposit_urgent.load(Ordering::SeqCst) {
+            // A poll coalesced during the deposit-retry
+            // loop is honoured here too (same cap rule:
+            // at cap it stays set for the tick).
             if urgent_reruns < 3
                 && let Some(poll_priority) = take_pending_poll_priority(fc)
             {
                 urgent_reruns = urgent_reruns.saturating_add(1);
-                priority = if deposit_urgent {
-                    RoundPriority::DepositUrgent
-                } else {
-                    poll_priority
-                };
+                priority = poll_priority;
                 fc.round_started_millis
                     .store(now_millis(), Ordering::SeqCst);
                 fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
                 continue;
             }
-            if !deposit_urgent {
-                break;
-            }
-            // slice2 sender: an urgent flag raised mid-round
-            // is usually a deposit deferred behind a direct
-            // handshake. Re-running the FULL round put the
-            // inbox poll, pending Responds and maintenance
-            // (minutes of bounded phases) between deposit
-            // attempts, while the 15 s resend tick kept
-            // re-dialling and re-marking the handshake
-            // in flight — the deposit phase could phase-lock
-            // behind the dial forever and Pending never
-            // moved, even though room/group queue flushes
-            // retry on their own short cadence. Retry the
-            // deposits phase alone on a short cadence first
-            // (bounded; covers the 30 s in-flight marker),
-            // then fall through to the full urgent re-run.
-            let mut deposit_still_urgent = false;
-            for _ in 0..12 {
-                fc.round_heartbeat_millis
-                    .store(now_millis(), Ordering::SeqCst);
-                tokio::time::sleep(Duration::from_secs(3)).await;
-                fc.round_heartbeat_millis
-                    .store(now_millis(), Ordering::SeqCst);
-                if !deposit_retry_round(&state, fc).await {
-                    deposit_still_urgent = true;
-                    break;
-                }
-                if !take_deposit_urgent(fc) {
-                    deposit_still_urgent = false;
-                    break;
-                }
-                deposit_still_urgent = true;
-            }
-            if !deposit_still_urgent && !fc.deposit_urgent.load(Ordering::SeqCst) {
-                // A poll coalesced during the deposit-retry
-                // loop is honoured here too (same cap rule:
-                // at cap it stays set for the tick).
-                if urgent_reruns < 3
-                    && let Some(poll_priority) = take_pending_poll_priority(fc)
-                {
-                    urgent_reruns = urgent_reruns.saturating_add(1);
-                    priority = poll_priority;
-                    fc.round_started_millis
-                        .store(now_millis(), Ordering::SeqCst);
-                    fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
-                    continue;
-                }
-                break;
-            }
-            urgent_reruns = urgent_reruns.saturating_add(1);
-            if urgent_reruns > 3 {
-                // Consume the deposit flag too: leaving it
-                // set makes the next tick start this loop
-                // again at once. The cadence round still
-                // deposits. `poll_rerun` is deliberately NOT
-                // consumed here — the tick starts a round
-                // for a stranded coalesced poll.
-                let _ = take_deposit_urgent(fc);
-                warn!(
-                    "first-contact urgent re-runs exhausted; deposit retry falls back to cadence"
-                );
-                break;
-            }
-            // Deposit urgency keeps its established ordering
-            // and sender-only retry behavior.
-            priority = RoundPriority::DepositUrgent;
-            fc.round_started_millis
-                .store(now_millis(), Ordering::SeqCst);
-            fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
+            break;
         }
-    });
+        urgent_reruns = urgent_reruns.saturating_add(1);
+        if urgent_reruns > 3 {
+            // Consume the deposit flag too: leaving it
+            // set makes the next tick start this loop
+            // again at once. The cadence round still
+            // deposits. `poll_rerun` is deliberately NOT
+            // consumed here — the tick starts a round
+            // for a stranded coalesced poll.
+            let _ = take_deposit_urgent(fc);
+            warn!("first-contact urgent re-runs exhausted; deposit retry falls back to cadence");
+            break;
+        }
+        // Deposit urgency keeps its established ordering
+        // and sender-only retry behavior.
+        priority = RoundPriority::DepositUrgent;
+        fc.round_started_millis
+            .store(now_millis(), Ordering::SeqCst);
+        fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
+    }
+}
+
+async fn deposit_retry_burst(state: &Arc<AppState>, fc: &'static FirstContactState) -> bool {
+    let mut deposit_still_urgent = false;
+    for _ in 0..12 {
+        fc.round_heartbeat_millis
+            .store(now_millis(), Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        fc.round_heartbeat_millis
+            .store(now_millis(), Ordering::SeqCst);
+        if !deposit_retry_round(state, fc).await {
+            deposit_still_urgent = true;
+            break;
+        }
+        if !take_deposit_urgent(fc) {
+            deposit_still_urgent = false;
+            break;
+        }
+        deposit_still_urgent = true;
+    }
+    deposit_still_urgent
 }
 
 /// urgent-sender-finish: every deposit-stage recorder in
