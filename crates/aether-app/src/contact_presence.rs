@@ -6155,7 +6155,7 @@ mod tests {
             false,
         )
         .expect("no-relay discovery builds");
-        assert!(discovery.bootstrap_nodes().is_empty());
+        assert_eq!(discovery.bootstrap_nodes(), [] as [String; 0]);
         register_shared_discovery(discovery.clone());
         assert!(sync_shared_publish_gate(true));
         assert!(discovery.listen_only());

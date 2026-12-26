@@ -1729,20 +1729,37 @@ async fn inline_gathered_sdp(
     fallback: String,
     relay_only: bool,
 ) -> String {
-    let deadline = tokio::time::Instant::now() + INLINE_ICE_GATHER_WAIT;
+    // Tiered: EOC or NAT-crossing (srflx/relay) exits
+    // immediately; host-only waits cap; no candidate waits
+    // longer (empty SDP is the failure mode); relay-only
+    // waits longest for TURN allocation.
+    let started = tokio::time::Instant::now();
     let mut best = fallback;
     loop {
         if let Some(desc) = pc.local_description().await {
-            let complete = desc.sdp.contains("a=end-of-candidates");
             let stripped = strip_sdp_related_addresses(&desc.sdp, relay_only);
-            if stripped.contains("a=candidate:") {
-                best = stripped;
+            let has_candidate = stripped.contains("a=candidate:");
+            let nat_crossing = stripped.contains(" typ srflx") || stripped.contains(" typ relay");
+            if has_candidate {
+                best = stripped.clone();
             }
-            if complete {
+            if stripped.lines().any(|l| l.trim() == "a=end-of-candidates")
+                || (nat_crossing && !relay_only)
+                || (relay_only && stripped.contains(" typ relay"))
+            {
                 return best;
             }
-        }
-        if tokio::time::Instant::now() >= deadline {
+            let cap_ms = if relay_only {
+                4_000
+            } else if has_candidate {
+                1_500
+            } else {
+                2_500
+            };
+            if started.elapsed() >= std::time::Duration::from_millis(cap_ms) {
+                return best;
+            }
+        } else if started.elapsed() >= INLINE_ICE_GATHER_WAIT {
             return best;
         }
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;

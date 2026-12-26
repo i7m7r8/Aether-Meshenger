@@ -889,7 +889,7 @@ fn open_input_stream(start_index: usize) -> Result<OpenedInput> {
     // Stamping after the probe (the old code) silently
     // kept the old route for the rest of the call.
     let device_generation = preferred_device_generation();
-    let mut first_opened: Option<OpenedInput> = None;
+    let mut first_opened_index: Option<usize> = None;
     let mut last_error: Option<MediaError> = None;
     for step in 0..INPUT_LADDER.len() {
         let config_index = (start_index + step) % INPUT_LADDER.len();
@@ -911,20 +911,21 @@ fn open_input_stream(start_index: usize) -> Result<OpenedInput> {
                 });
             }
             Err(error) => {
+                // mic-close-before-open: never probe next
+                // rung while a started stream is alive.
                 last_error = Some(error);
-                if first_opened.is_none() {
-                    first_opened = Some(OpenedInput {
-                        stream,
-                        probe_samples: Vec::new(),
-                        config_index,
-                        device_generation,
-                    });
-                }
+                first_opened_index.get_or_insert(config_index);
+                drop(stream);
             }
         }
     }
-    match first_opened {
-        Some(opened) => Ok(opened),
+    match first_opened_index {
+        Some(index) => try_open_input(INPUT_LADDER[index]).map(|stream| OpenedInput {
+            stream,
+            probe_samples: Vec::new(),
+            config_index: index,
+            device_generation,
+        }),
         None => Err(last_error.unwrap_or_else(|| {
             MediaError::AudioUnavailable("no microphone stream could be opened".to_string())
         })),
@@ -994,7 +995,7 @@ fn negotiated(stream: &RawStream) -> (u32, u16) {
 
 /// Android microphone via AAudio.
 pub struct AndroidMic {
-    stream: RawStream,
+    stream: Option<RawStream>,
     pending: VecDeque<i16>,
     sample_rate: u32,
     channels: u16,
@@ -1035,7 +1036,7 @@ impl AndroidMic {
         let opened = open_input_stream(0)?;
         let (sample_rate, channels) = negotiated(&opened.stream);
         Ok(Self {
-            stream: opened.stream,
+            stream: Some(opened.stream),
             pending: opened.probe_samples.into(),
             sample_rate,
             channels,
@@ -1050,7 +1051,9 @@ impl AndroidMic {
     /// path) for stream-info surfaces.
     #[must_use]
     pub fn voice_readback(&self) -> VoiceAudioReadback {
-        self.stream.readback
+        self.stream
+            .as_ref()
+            .map_or_else(Default::default, |stream| stream.readback)
     }
 
     /// Replace the current stream with the next ladder rung
@@ -1059,9 +1062,11 @@ impl AndroidMic {
     /// are dropped and callers re-read
     /// `input_sample_rate` / `input_channels` per frame.
     fn reopen(&mut self) -> Result<()> {
+        // mic-close-before-open
+        drop(self.stream.take());
         let opened = open_input_stream(self.config_index + 1)?;
         let (sample_rate, channels) = negotiated(&opened.stream);
-        self.stream = opened.stream;
+        self.stream = Some(opened.stream);
         self.sample_rate = sample_rate;
         self.channels = channels;
         self.config_index = opened.config_index;
@@ -1086,10 +1091,11 @@ impl MicSource for AndroidMic {
             wall_millis(),
             self.route_retry_millis,
         ) {
+            drop(self.stream.take());
             match open_input_stream(self.config_index) {
                 Ok(opened) => {
                     let (sample_rate, channels) = negotiated(&opened.stream);
-                    self.stream = opened.stream;
+                    self.stream = Some(opened.stream);
                     self.sample_rate = sample_rate;
                     self.channels = channels;
                     self.config_index = opened.config_index;
@@ -1147,8 +1153,12 @@ impl MicSource for AndroidMic {
             // `need_frames * channels` samples, and AAudio writes
             // at most that many; the stream is open and owned by
             // this struct.
+            let Some(stream) = self.stream.as_ref() else {
+                self.reopen()?;
+                continue;
+            };
             let read = unsafe {
-                self.stream.read(
+                stream.read(
                     buf.as_mut_ptr().cast::<c_void>(),
                     i32::try_from(need_frames).unwrap_or(0),
                     timeout_nanos,

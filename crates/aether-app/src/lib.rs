@@ -10610,6 +10610,8 @@ fn run_in_background_with_deliver<T: Send + 'static>(
 /// the cap the file becomes `crash.log.1` (one generation
 /// kept) instead of being wiped — the wipe could delete
 /// exactly the freeze evidence being collected.
+static CALL_PREVIEW_IN_FLIGHT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 static CRASH_LOG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 const CRASH_LOG_MAX_BYTES: u64 = 256 * 1024;
 /// Last breadcrumb (action, millis) for the stall watchdog:
@@ -10665,6 +10667,20 @@ pub(crate) fn crash_breadcrumb(action: &str) {
         *guard = Some((action.to_string(), now_millis()));
     }
     crash_log_append(&format!("breadcrumb {action}"));
+}
+
+static CALL_BREADCRUMB_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Fsynced write-ahead call-stage breadcrumb. Stage/phase/
+/// code only — never peer ids, SDP or candidates.
+pub(crate) fn call_breadcrumb(stage: &str, phase: &str, code: &str) {
+    let seq = CALL_BREADCRUMB_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Ok(mut guard) = CRASH_LAST_ACTION.lock() {
+        *guard = Some((format!("call:{stage}"), now_millis()));
+    }
+    crash_log_append_sync(
+        &format!("call-stage seq={seq} stage={stage} phase={phase} code={code}"),
+        true,
+    );
 }
 
 /// Last breadcrumb as `action age-ms=N`: a stall line must
@@ -21805,15 +21821,14 @@ async fn setup_call_media(
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         ));
     }
-    if let Ok(mut guard) = state.media_pipeline.lock() {
-        // Stop the replaced pipeline: dropping its Arc
-        // does not stop capture threads (they hold their
-        // own Arc), so a second setup left two mic
-        // claims running and the old one never released.
-        if let Some(old) = guard.replace(pipeline) {
-            old.set_media_tap(None);
-            old.stop();
-        }
+    let replaced = state
+        .media_pipeline
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.replace(pipeline));
+    if let Some(old) = replaced {
+        old.set_media_tap(None);
+        old.stop();
     }
     apply_call_media_gate(state); // slice6-falsify-fix
     Ok((pc, warm_offer, warm_rx))
@@ -21838,12 +21853,17 @@ fn end_call_cleanup(state: &AppState) {
     // funnel every call end passes through, and stopping is
     // idempotent when nothing is ringing.
     state.push.ringtone().stop_ringing();
-    if let Ok(mut pipeline) = state.media_pipeline.lock()
-        && let Some(pipeline) = pipeline.take()
-    {
+    call_breadcrumb("cleanup-pipeline-stop", "begin", "");
+    let taken_pipeline = state
+        .media_pipeline
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take());
+    if let Some(pipeline) = taken_pipeline {
         pipeline.set_media_tap(None);
         pipeline.stop();
     }
+    call_breadcrumb("cleanup-pipeline-stop", "done", "");
     // slice6-falsify-fix (P1-10): orphan the ended
     // session's handler flags behind fresh ones and drop
     // ownership, so late handler writes cannot connect
@@ -30880,15 +30900,10 @@ async fn housekeeping_task(state: Arc<AppState>, node: Arc<Node>, weak: Weak<App
             // Single-flight: if a preview closure is still
             // queued/running, drop this post instead of
             // queueing stale PNG work ahead of touch.
-            static PREVIEW_IN_FLIGHT: std::sync::atomic::AtomicBool =
-                std::sync::atomic::AtomicBool::new(false);
-            if PREVIEW_IN_FLIGHT.swap(true, Ordering::SeqCst) {
-                // dropped; next tick repaints newest frame
-            } else {
+            if !CALL_PREVIEW_IN_FLIGHT.swap(true, Ordering::SeqCst) {
                 let weak = weak.clone();
                 let state_clone = state.clone();
                 let posted = slint::invoke_from_event_loop(move || {
-                    PREVIEW_IN_FLIGHT.store(false, Ordering::SeqCst);
                     if let Some(app) = weak.upgrade()
                         && app.get_current_page() == "call"
                     {
@@ -30899,9 +30914,10 @@ async fn housekeeping_task(state: Arc<AppState>, node: Arc<Node>, weak: Weak<App
                         }
                         refresh_call_coach(&app, &state_clone);
                     }
+                    CALL_PREVIEW_IN_FLIGHT.store(false, Ordering::SeqCst);
                 });
                 if posted.is_err() {
-                    PREVIEW_IN_FLIGHT.store(false, Ordering::SeqCst);
+                    CALL_PREVIEW_IN_FLIGHT.store(false, Ordering::SeqCst);
                 }
             }
         }
@@ -31036,10 +31052,11 @@ async fn node_supervisor(
 /// internally, so 1 s bounds status-line staleness without
 /// burning wakeups.
 fn node_tick_interval(state: &AppState) -> std::time::Duration {
-    let media_live = state
-        .media_pipeline
-        .lock()
-        .is_ok_and(|guard| guard.is_some());
+    let media_live = (has_live_call(state) || group_call_app::group_call_live(state))
+        && state
+            .media_pipeline
+            .lock()
+            .is_ok_and(|guard| guard.is_some());
     let call_or_recording = has_live_call(state)
         || state
             .pending_call_offer
@@ -38442,6 +38459,27 @@ fn message_file_for_sharing(
 /// media cleanup and waiting-call promotion. UI repaint is
 /// the caller's job (`sync_call_ui`).
 fn end_call_locally(state: &Arc<AppState>) {
+    // Single-flight: double-tap / tap+shade hangup must not
+    // run concurrent ends (second worker could end the
+    // promoted waiting call).
+    static END_IN_FLIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if END_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    struct EndGuard;
+    impl Drop for EndGuard {
+        fn drop(&mut self) {
+            END_IN_FLIGHT.store(false, Ordering::SeqCst);
+        }
+    }
+    let _end_guard = EndGuard;
+    let target_generation = state.call_transport_generation.load(Ordering::SeqCst);
+    let target_pipeline = state
+        .media_pipeline
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    call_breadcrumb("end", "begin", "local");
     group_call_app::end_group_call(state);
     // History: ending a still-ringing incoming call from
     // here is a decline; ending a live 1:1 call finishes
@@ -38508,8 +38546,24 @@ fn end_call_locally(state: &Arc<AppState>) {
             }
         }
     }
-    end_call_cleanup(state);
-    promote_waiting_call(state);
+    // Generation/ptr_eq guard: if a newer setup replaced
+    // the pipeline during end, cleanup must not tear it down.
+    let current_pipeline = state
+        .media_pipeline
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone());
+    let same_pipeline = match (&target_pipeline, &current_pipeline) {
+        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    };
+    if same_pipeline || state.call_transport_generation.load(Ordering::SeqCst) == target_generation
+    {
+        end_call_cleanup(state);
+        promote_waiting_call(state);
+    }
+    call_breadcrumb("call-ended", "done", "local");
     info!("call ended");
 }
 
@@ -38740,6 +38794,7 @@ fn slice12_group_call_id(group: &group_call_app::GroupCallUiState) -> String {
     )
 }
 
+#[expect(clippy::too_many_lines)] // cohesive platform-event dispatch
 fn slice12_sync_call_platform(app: &AppWindow, state: &Arc<AppState>) {
     use crate::android::CallPlatformEvent;
     for event in crate::android::take_call_platform_events() {
@@ -40705,7 +40760,14 @@ fn start_call_with_kind(
             diag.session_setup_outcome = Some("not-attempted");
         });
     }
+    call_breadcrumb("out-dial", "begin", "");
     let mut call = CallSession::outgoing(peer_id.clone(), kind);
+    // Dial state stored BEFORE offer: busy/glare/ringing/
+    // answer/cancel all see the dial from t=0.
+    let dial_generation = state.call_transport_generation.load(Ordering::SeqCst);
+    if let Ok(mut guard) = state.call.lock() {
+        *guard = Some(call.clone());
+    }
     // Call history: track from dial; every fail path below
     // finishes it, a connected call finishes at hangup.
     calls_app::begin(
@@ -40863,6 +40925,17 @@ fn start_call_with_kind(
                 // the media tap): media can flow the moment
                 // ICE proves it cannot connect (hard CGNAT).
                 relay_forward_app::arm_call_relay(state, &peer_id);
+                let dial_current = state.call.lock().ok().is_some_and(|guard| {
+                    guard
+                        .as_ref()
+                        .is_some_and(|stored| stored.id == call.id && stored.is_live())
+                });
+                if !dial_current {
+                    call_breadcrumb("out-dial", "fail", "cancelled");
+                    return Err("Call cancelled".to_string());
+                }
+                let _ = dial_generation;
+                call_breadcrumb("out-offer-send", "begin", "");
                 if let Err(message) =
                     send_call_offer(state, &mut call, peer_name, &targets, &offer, signalling_rx)
                 {
@@ -41696,50 +41769,30 @@ fn spawn_ice_forwarder(
                     diag_with(&state, |diag| diag.local_send_failed += 1);
                     continue;
                 };
-                // Retry a failed candidate send with the
-                // identical bytes (replay-safe): a lost
-                // host/srflx candidate is never re-trickled
-                // by WebRTC, so one dial failure here used
-                // to mean ICE never completes.
-                for attempt in 0..3u32 {
-                    // ICE is call signalling: the generic
-                    // funnel labels Messaging, and the
-                    // receiver drops sealed signalling on
-                    // Messaging pre-decrypt — every trickled
-                    // candidate was discarded.
-                    if state
+                // Parallel single attempt + relay: serial
+                // 3x10s retries head-of-line blocked srflx.
+                let state_task = state.clone();
+                let addr_task = addr.clone();
+                tokio::spawn(async move {
+                    if state_task
                         .send_envelope_async_outcome_with(
-                            addr,
+                            &addr_task,
                             &bytes,
                             aether_p2p::ChannelPurpose::CallSignalling,
                             aether_p2p::DialIntent::User,
                         )
                         .await
-                        == SendOutcome::Sent
-                    {
-                        break;
-                    }
-                    if attempt < 2 {
-                        tokio::time::sleep(std::time::Duration::from_secs(u64::from(attempt) + 1))
-                            .await;
-                    } else {
-                        // Direct dial dead (hard CGNAT):
-                        // the volunteer relay carries the
-                        // candidate; without it ICE never
-                        // sees the srflx/relay pair and the
-                        // answered call still fails.
-                        if relay_forward_app::send_signaling_via_relay(
-                            &state,
-                            &addr.id.to_string(),
+                        != SendOutcome::Sent
+                        && !relay_forward_app::send_signaling_via_relay(
+                            &state_task,
+                            &addr_task.id.to_string(),
                             &bytes,
-                        ) {
-                            info!("ICE candidate relayed to {}", addr.id);
-                        } else {
-                            warn!("ICE candidate to {} could not be delivered", addr.id);
-                            diag_with(&state, |diag| diag.local_send_failed += 1);
-                        }
+                        )
+                    {
+                        warn!("ICE candidate to {} could not be delivered", addr_task.id);
+                        diag_with(&state_task, |diag| diag.local_send_failed += 1);
                     }
-                }
+                });
             }
         }
     });
