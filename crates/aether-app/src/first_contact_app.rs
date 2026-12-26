@@ -194,6 +194,23 @@ pub(crate) struct FirstContactState {
     round_generation: AtomicU64,
     round_started_millis: AtomicU64,
     round_heartbeat_millis: AtomicU64,
+    round_phase_code: AtomicU64,
+    round_phase_started_millis: AtomicU64,
+    round_stale_phase_code: AtomicU64,
+    /// Independent urgent-deposit lane: add-contact must
+    /// not queue behind a running routine round's
+    /// identity/membership phases (device 2026-12-26:
+    /// sender_create=0, round_starts=1, coalesced=92).
+    deposit_lane_running: AtomicBool,
+    deposit_lane_generation: AtomicU64,
+    deposit_lane_heartbeat_millis: AtomicU64,
+    deposit_lane_no_dht_millis: AtomicU64,
+    deposit_lane_starts: AtomicU64,
+    /// Single ownership token for drive_pending_deposits:
+    /// lane and round deposits phase never drive at once.
+    deposits_driving: AtomicBool,
+    deposits_drive_generation: AtomicU64,
+    deposits_drive_claimed_millis: AtomicU64,
     last_no_dht_warn_millis: AtomicU64,
     // urgent-rx: identity/membership publish failure
     // backoff (a stored-nowhere 14-chunk publish must not
@@ -481,6 +498,44 @@ fn poll_outcome_name(code: u64) -> &'static str {
     }
 }
 
+fn round_phase_code(name: &str) -> u64 {
+    match name {
+        "pre_round" => 1,
+        "inbox_poll" => 2,
+        "identity_record" => 3,
+        "pending_responds" => 4,
+        "deposits" => 5,
+        "membership_publish" => 6,
+        "membership_fetch" => 7,
+        "channel_descriptors" => 8,
+        "deposit_retry" => 9,
+        _ => 0,
+    }
+}
+
+fn round_phase_name(code: u64) -> &'static str {
+    match code {
+        1 => "pre_round",
+        2 => "inbox_poll",
+        3 => "identity_record",
+        4 => "pending_responds",
+        5 => "deposits",
+        6 => "membership_publish",
+        7 => "membership_fetch",
+        8 => "channel_descriptors",
+        9 => "deposit_retry",
+        _ => "idle",
+    }
+}
+
+fn note_round_phase(fc: &FirstContactState, name: &str) {
+    let now = now_millis();
+    fc.round_phase_started_millis.store(now, Ordering::SeqCst);
+    fc.round_phase_code
+        .store(round_phase_code(name), Ordering::SeqCst);
+    fc.round_heartbeat_millis.store(now, Ordering::SeqCst);
+}
+
 /// Age of a ledger stamp for display: `-1` when the event
 /// never happened (stamp 0), so a raw epoch alone never
 /// has to be eyeballed against the current clock.
@@ -549,7 +604,7 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
     let archive_finished = fc.archive_last_poll_finished_millis.load(Ordering::SeqCst);
     let drop = fc.inbox_last_drop_millis.load(Ordering::SeqCst);
     format!(
-        "inbox_poll age_ms={} outcome={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={} wake_code={} wake_age_ms={} sender_create={} sender_deferred={} sender_identity_found={} sender_identity_not_found={} sender_identity_invalid={} sender_identity_timeout={} sender_identity_error={} sender_publish_started={} sender_publish_age_ms={} sender_publish_healthy={} sender_publish_degraded={} sender_publish_empty={} sender_publish_slots={} sender_publish_stored_at_sum={} sender_publish_errors={} sender_publish_readback_verified={} tick={} round_starts={} round_coalesced={} stale_takeovers={} no_dht_rounds={}",
+        "inbox_poll age_ms={} outcome={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={} wake_code={} wake_age_ms={} sender_create={} sender_deferred={} sender_identity_found={} sender_identity_not_found={} sender_identity_invalid={} sender_identity_timeout={} sender_identity_error={} sender_publish_started={} sender_publish_age_ms={} sender_publish_healthy={} sender_publish_degraded={} sender_publish_empty={} sender_publish_slots={} sender_publish_stored_at_sum={} sender_publish_errors={} sender_publish_readback_verified={} tick={} round_starts={} round_coalesced={} stale_takeovers={} no_dht_rounds={} round_running={} phase={} phase_age_ms={} stale_phase={} lane_starts={} lane_running={}",
         ledger_age_millis(finished, now),
         poll_outcome_name(fc.inbox_last_outcome.load(Ordering::SeqCst)),
         fc.inbox_last_found.load(Ordering::SeqCst),
@@ -599,6 +654,12 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
         fc.round_coalesced.load(Ordering::SeqCst),
         fc.round_stale_takeovers.load(Ordering::SeqCst),
         fc.round_no_dht.load(Ordering::SeqCst),
+        u64::from(fc.round_running.load(Ordering::SeqCst)),
+        round_phase_name(fc.round_phase_code.load(Ordering::SeqCst)),
+        ledger_age_millis(fc.round_phase_started_millis.load(Ordering::SeqCst), now),
+        round_phase_name(fc.round_stale_phase_code.load(Ordering::SeqCst)),
+        fc.deposit_lane_starts.load(Ordering::SeqCst),
+        u64::from(fc.deposit_lane_running.load(Ordering::SeqCst)),
     )
 }
 
@@ -2056,11 +2117,13 @@ pub(crate) fn tick(state: &Arc<AppState>) {
             }
         }
     }
-    // Event-driven deposit (add/queue/Send now) outranks
-    // every cadence: deposit-first round on this tick.
-    if take_deposit_urgent(fc) {
-        start_round(state, RoundPriority::DepositUrgent);
-        return;
+    // Event-driven deposit (add/queue/Send now) runs on
+    // its own lane, parallel with any running round:
+    // coalescing into a boot routine round starved
+    // sender_create for minutes (device 2026-12-26,
+    // coalesced=92). Fall through: poll cadence proceeds.
+    if fc.deposit_urgent.load(Ordering::SeqCst) {
+        start_deposit_lane(state);
     }
     // A coalesced wake/cadence request left by a running
     // round starts as soon as the round is idle, not after
@@ -2082,6 +2145,20 @@ pub(crate) fn tick(state: &Arc<AppState>) {
     }
     if !foreground {
         fc.was_foreground.store(false, Ordering::SeqCst);
+    }
+    if fc.round_running.load(Ordering::SeqCst)
+        && !round_stale(
+            fc.round_heartbeat_millis
+                .load(Ordering::SeqCst)
+                .max(fc.round_started_millis.load(Ordering::SeqCst)),
+            now,
+        )
+    {
+        // Cadence attempt while running only inflated
+        // round_coalesced every tick; running task honours
+        // coalesced poll flags on completion. A stale
+        // round falls through to takeover in start_round.
+        return;
     }
     let interval = poll_interval_millis(
         foreground,
@@ -2124,6 +2201,120 @@ pub(crate) fn wake_poll(state: &Arc<AppState>) {
     start_round(state, RoundPriority::InboxFirst);
 }
 
+/// Ownership token for one drive_pending_deposits run.
+/// Generation + claim stamp: a drive wedged in blocking
+/// sync work past 180s can be taken over, and the wedged
+/// guard's drop cannot clear the new owner's token.
+struct DepositsDriveGuard<'a> {
+    fc: &'a FirstContactState,
+    generation: u64,
+}
+
+impl Drop for DepositsDriveGuard<'_> {
+    fn drop(&mut self) {
+        if self.fc.deposits_drive_generation.load(Ordering::SeqCst) == self.generation {
+            self.fc.deposits_driving.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+fn try_claim_deposits_drive(fc: &FirstContactState) -> Option<DepositsDriveGuard<'_>> {
+    let now = now_millis();
+    if !fc.deposits_driving.swap(true, Ordering::SeqCst) {
+        let generation = fc.deposits_drive_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        fc.deposits_drive_claimed_millis
+            .store(now, Ordering::SeqCst);
+        return Some(DepositsDriveGuard { fc, generation });
+    }
+    let claimed = fc.deposits_drive_claimed_millis.load(Ordering::SeqCst);
+    if claimed == 0 || now.saturating_sub(claimed) < 180_000 {
+        return None;
+    }
+    // Wedged owner: exactly one takeover wins the stamp CAS.
+    if fc
+        .deposits_drive_claimed_millis
+        .compare_exchange(claimed, now, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return None;
+    }
+    warn!("deposits drive wedged >180s; taking over");
+    let generation = fc.deposits_drive_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    Some(DepositsDriveGuard { fc, generation })
+}
+
+struct DepositLaneGuard(u64);
+
+impl Drop for DepositLaneGuard {
+    fn drop(&mut self) {
+        let fc = global_fc();
+        if fc.deposit_lane_generation.load(Ordering::SeqCst) == self.0 {
+            fc.deposit_lane_running.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+fn start_deposit_lane(state: &Arc<AppState>) {
+    let fc = global_fc();
+    let now = now_millis();
+    let no_dht = fc.deposit_lane_no_dht_millis.load(Ordering::SeqCst);
+    if no_dht != 0 && now.saturating_sub(no_dht) < 15_000 {
+        return;
+    }
+    fc.deposit_lane_heartbeat_millis
+        .store(now, Ordering::SeqCst);
+    if fc.deposit_lane_running.swap(true, Ordering::SeqCst)
+        && !round_stale(fc.deposit_lane_heartbeat_millis.load(Ordering::SeqCst), now)
+    {
+        return;
+    }
+    fc.deposit_lane_starts.fetch_add(1, Ordering::SeqCst);
+    let generation = fc.deposit_lane_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    fc.deposit_lane_heartbeat_millis
+        .store(now, Ordering::SeqCst);
+    let state = Arc::clone(state);
+    let runtime = state.runtime.handle().clone();
+    runtime.spawn(run_deposit_lane_task(state, generation));
+}
+
+async fn run_deposit_lane_task(state: Arc<AppState>, generation: u64) {
+    let fc = global_fc();
+    let _guard = DepositLaneGuard(generation);
+    let mut reruns = 0u8;
+    loop {
+        fc.deposit_lane_heartbeat_millis
+            .store(now_millis(), Ordering::SeqCst);
+        let _ = take_deposit_urgent(fc);
+        // Wait out a round deposits phase already driving;
+        // its snapshot may predate this urgent peer.
+        let mut waited = 0u32;
+        while fc.deposits_driving.load(Ordering::SeqCst) && waited < 150 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            fc.deposit_lane_heartbeat_millis
+                .store(now_millis(), Ordering::SeqCst);
+            waited += 1;
+        }
+        fc.deposit_lane_heartbeat_millis
+            .store(now_millis(), Ordering::SeqCst);
+        if !deposit_retry_round(&state, fc).await {
+            fc.deposit_lane_no_dht_millis
+                .store(now_millis(), Ordering::SeqCst);
+            return;
+        }
+        fc.deposit_lane_no_dht_millis.store(0, Ordering::SeqCst);
+        if !fc.deposit_urgent.load(Ordering::SeqCst) {
+            break;
+        }
+        reruns = reruns.saturating_add(1);
+        if reruns > 3 {
+            let _ = take_deposit_urgent(fc);
+            warn!("deposit lane re-runs exhausted; cadence round owns retry");
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
 fn start_round(state: &Arc<AppState>, priority: RoundPriority) {
     let fc = global_fc();
     // urgent-rx falsification: no concurrent takeover of a
@@ -2159,12 +2350,15 @@ fn start_round(state: &Arc<AppState>, priority: RoundPriority) {
         // the generation guard stops the wedged round
         // clearing the new round's flag when it unwinds.
         fc.round_stale_takeovers.fetch_add(1, Ordering::SeqCst);
+        fc.round_stale_phase_code
+            .store(fc.round_phase_code.load(Ordering::SeqCst), Ordering::SeqCst);
         warn!("first-contact round stale >180s; taking over");
     }
     fc.round_starts.fetch_add(1, Ordering::SeqCst);
     let generation = fc.round_generation.fetch_add(1, Ordering::SeqCst) + 1;
     fc.round_started_millis.store(now, Ordering::SeqCst);
     fc.last_round_millis.store(now, Ordering::SeqCst);
+    note_round_phase(fc, "pre_round");
     let state = Arc::clone(state);
     let runtime = state.runtime.handle().clone();
     runtime.spawn(run_round_task(state, priority, generation));
@@ -2179,6 +2373,7 @@ impl Drop for RoundGuard {
         let fc = global_fc();
         if fc.round_generation.load(Ordering::SeqCst) == self.0 {
             fc.round_running.store(false, Ordering::SeqCst);
+            fc.round_phase_code.store(0, Ordering::SeqCst);
         }
     }
 }
@@ -2203,98 +2398,23 @@ async fn run_round_task(state: Arc<AppState>, priority: RoundPriority, generatio
     let mut urgent_reruns = 0u8;
     loop {
         round(&state, priority).await;
-        let deposit_urgent = take_deposit_urgent(fc);
-        // Honor a coalesced wake before any slow publish.
-        // Deposit urgency still outranks wake urgency and
-        // retains the established sender retry semantics.
+        // Deposit urgency is owned by the independent
+        // lane; never steal its flag here.
+        if fc.deposit_urgent.load(Ordering::SeqCst) {
+            start_deposit_lane(&state);
+        }
         if urgent_reruns < 3
             && let Some(poll_priority) = take_pending_poll_priority(fc)
         {
             urgent_reruns = urgent_reruns.saturating_add(1);
-            priority = if deposit_urgent {
-                RoundPriority::DepositUrgent
-            } else {
-                poll_priority
-            };
+            priority = poll_priority;
             fc.round_started_millis
                 .store(now_millis(), Ordering::SeqCst);
             fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
             continue;
         }
-        if !deposit_urgent {
-            break;
-        }
-        // slice2 sender: an urgent flag raised mid-round
-        // is usually a deposit deferred behind a direct
-        // handshake. Re-running the FULL round put the
-        // inbox poll, pending Responds and maintenance
-        // (minutes of bounded phases) between deposit
-        // attempts, while the 15 s resend tick kept
-        // re-dialling and re-marking the handshake
-        // in flight — the deposit phase could phase-lock
-        // behind the dial forever and Pending never
-        // moved, even though room/group queue flushes
-        // retry on their own short cadence. Retry the
-        // deposits phase alone on a short cadence first
-        // (bounded; covers the 30 s in-flight marker),
-        // then fall through to the full urgent re-run.
-        let deposit_still_urgent = deposit_retry_burst(&state, fc).await;
-        if !deposit_still_urgent && !fc.deposit_urgent.load(Ordering::SeqCst) {
-            // A poll coalesced during the deposit-retry
-            // loop is honoured here too (same cap rule:
-            // at cap it stays set for the tick).
-            if urgent_reruns < 3
-                && let Some(poll_priority) = take_pending_poll_priority(fc)
-            {
-                urgent_reruns = urgent_reruns.saturating_add(1);
-                priority = poll_priority;
-                fc.round_started_millis
-                    .store(now_millis(), Ordering::SeqCst);
-                fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
-                continue;
-            }
-            break;
-        }
-        urgent_reruns = urgent_reruns.saturating_add(1);
-        if urgent_reruns > 3 {
-            // Consume the deposit flag too: leaving it
-            // set makes the next tick start this loop
-            // again at once. The cadence round still
-            // deposits. `poll_rerun` is deliberately NOT
-            // consumed here — the tick starts a round
-            // for a stranded coalesced poll.
-            let _ = take_deposit_urgent(fc);
-            warn!("first-contact urgent re-runs exhausted; deposit retry falls back to cadence");
-            break;
-        }
-        // Deposit urgency keeps its established ordering
-        // and sender-only retry behavior.
-        priority = RoundPriority::DepositUrgent;
-        fc.round_started_millis
-            .store(now_millis(), Ordering::SeqCst);
-        fc.last_round_millis.store(now_millis(), Ordering::SeqCst);
+        break;
     }
-}
-
-async fn deposit_retry_burst(state: &Arc<AppState>, fc: &'static FirstContactState) -> bool {
-    let mut deposit_still_urgent = false;
-    for _ in 0..12 {
-        fc.round_heartbeat_millis
-            .store(now_millis(), Ordering::SeqCst);
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        fc.round_heartbeat_millis
-            .store(now_millis(), Ordering::SeqCst);
-        if !deposit_retry_round(state, fc).await {
-            deposit_still_urgent = true;
-            break;
-        }
-        if !take_deposit_urgent(fc) {
-            deposit_still_urgent = false;
-            break;
-        }
-        deposit_still_urgent = true;
-    }
-    deposit_still_urgent
 }
 
 /// urgent-sender-finish: every deposit-stage recorder in
@@ -2805,6 +2925,10 @@ async fn deposit_retry_round(state: &Arc<AppState>, fc: &FirstContactState) -> b
         flag_deposit_urgent(fc);
         return false;
     };
+    let Some(_drive_guard) = try_claim_deposits_drive(fc) else {
+        flag_deposit_urgent(fc);
+        return true;
+    };
     let store: aether_p2p::SharedDhtStore = Arc::new(dht);
     // Same stale-pending expiry the deposits phase of a
     // full round runs first, so a dead pending handshake
@@ -2842,8 +2966,7 @@ async fn round_with(
     // activating sender urgency; deposit-urgent rounds retain
     // their poll-then-deposit ordering and retry path.
     for name in round_order(priority).iter().copied() {
-        fc.round_heartbeat_millis
-            .store(now_millis(), Ordering::SeqCst);
+        note_round_phase(fc, name);
         let timed_out = match name {
             "identity_record" => tokio::time::timeout(
                 Duration::from_secs(60),
@@ -2863,6 +2986,11 @@ async fn round_with(
             .await
             .is_err(),
             "deposits" => {
+                // Urgent lane already driving deposits:
+                // its full drive covers this phase.
+                let Some(_drive_guard) = try_claim_deposits_drive(fc) else {
+                    continue;
+                };
                 // urgent-rx: expire stale pending handshakes
                 // and clear their deposit state so a fresh
                 // deposit re-drives this same round instead
@@ -9343,6 +9471,24 @@ mod tests {
         assert_eq!(round_order(RoundPriority::DepositUrgent)[0], "inbox_poll");
         assert_eq!(round_order(RoundPriority::DepositUrgent)[1], "deposits");
         assert_eq!(URGENT_ROUND_ORDER[6], "channel_descriptors");
+        for name in [
+            "pre_round",
+            "inbox_poll",
+            "identity_record",
+            "pending_responds",
+            "deposits",
+            "membership_publish",
+            "membership_fetch",
+            "channel_descriptors",
+            "deposit_retry",
+        ] {
+            assert_eq!(round_phase_name(round_phase_code(name)), name);
+        }
+        let fc = FirstContactState::new();
+        let guard = try_claim_deposits_drive(&fc).expect("first claim");
+        assert!(try_claim_deposits_drive(&fc).is_none());
+        drop(guard);
+        assert!(try_claim_deposits_drive(&fc).is_some());
     }
 
     #[tokio::test]
