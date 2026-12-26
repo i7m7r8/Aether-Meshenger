@@ -1016,7 +1016,7 @@ enum RoundPriority {
     // Production urgent deposits run on the independent
     // deposit lane; this ordering is exercised by the
     // test-only `round_once` path and ordering contract.
-    #[expect(dead_code, reason = "test-only round_once ordering")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "test-only round_once ordering"))]
     DepositUrgent,
 }
 
