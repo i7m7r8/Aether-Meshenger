@@ -2,14 +2,24 @@
 
 ## Principles
 
-1. **No central server.** No accounts, no phone numbers, no message
-   store, no call server. Peers dial each other by public key.
+1. **No Aether-operated server.** No accounts, no phone numbers, no
+   Aether message store, no call server. Peers dial each other by
+   public key. Rendezvous/discovery, username lookup, first-contact
+   deposits and the offline mailbox are sealed records stored as
+   signed events on public Nostr WSS relays run by independent
+   operators (owner directive 2026-12-26, replacing the public
+   BitTorrent Mainline DHT). That is federated third-party storage,
+   not "nothing stored anywhere": relays see IP, timing, kind,
+   hashed topic and size, and retention is operator policy. See
+   `docs/audit/nostr-relay-replacement-2026-12-26.md`.
 2. **Pure Rust.** Backend, frontend and API are all Rust. UI is Slint.
    No Kotlin, no Gradle, no Java, no UniFFI.
 3. **Quantum-resistant by default.** Hybrid classical + post-quantum
    everywhere it matters, not PQC as an optional flag.
 4. **Local-first.** All data lives encrypted on the device. The
-   network is a transport, not a database.
+   network is a transport plus a sealed, expiring rendezvous/mailbox
+   record store on public relays — never a plaintext database, and
+   never the source of truth for identity or history.
 5. **Honest about limits.** Anything not yet built is stated in the
    README; nothing is faked.
 
@@ -29,8 +39,9 @@
 └──────┬────────────────┘  └────────────┬──────────────┘
        │                                │
 ┌──────▼────────────────────────────────▼───────────────┐
-│ aether-p2p (iroh QUIC)                                 │
-│  direct connections · frames · discovery · relay (opt) │
+│ aether-p2p (iroh QUIC + Nostr WSS relay pool)          │
+│  direct connections · frames · discovery · mailbox ·   │
+│  peer relay (opt)                                      │
 └──────┬────────────────────────────────────────────────┘
        │
 ┌──────▼────────────────┐  ┌───────────────────────────┐
@@ -100,10 +111,17 @@ small and testable.
    on); a frame for a peer with no session establishes one first
    and retries once.
 5. Peer decrypts, verifies sender, persists, shows a receipt.
-6. Peer offline? Online-only P2P: the message retries briefly
-   (2 minutes, status `Queued`) while both peers/app run, then
-   is marked failed. No offline mailbox, store-and-forward or
-   custody deposit delivers it later.
+6. Peer offline? The live send retries briefly (2 minutes, status
+   `Queued`) while both peers/app run; the sealed envelope is also
+   deposited to the offline mailbox on the public Nostr relays
+   (chunked regular stored events, kinds 1078–1081, record cap
+   8192 bytes), so the receiver can fetch and decrypt it on coming
+   online even if the sender has gone offline. Delivery is
+   best-effort: a publish is healthy only with OK receipts from at
+   least 5 relays, absence is claimed only after EOSE from a quorum
+   of relays (fewer answers = unknown, never absent), NIP-40 expiry
+   is advisory, and relay retention is operator policy. A
+   force-stopped app still cannot be woken by relays alone.
 7. Files are split by the messaging layer's `FileTransfer` into
    64 KiB chunks: a JSON `file-header` frame first, then one JSON
    `Chunk` frame per chunk. The receiver spills out-of-order
@@ -119,6 +137,47 @@ small and testable.
    / group key, AAD binds conversation + kind + seq + timestamp,
    replay window 128), so media is end-to-end encrypted on top of
    QUIC TLS, not sent in clear.
+
+## Rendezvous, discovery and mailbox (Nostr relays)
+
+Since 2026-12-26 (owner directive) the public BitTorrent Mainline
+DHT (BEP5/BEP44/pkarr) is fully replaced by public Nostr relays
+over WSS (`crates/aether-p2p/src/nostr.rs`, with the existing
+`rendezvous`/`dht`-facade callers rewritten over the relay pool).
+Eight default relays — `wss://relay.damus.io`, `wss://nos.lol`,
+`wss://relay.primal.net`, `wss://relay.snort.social`,
+`wss://relay.nostr.net`, `wss://nostr.mom`, `wss://offchain.pub`,
+`wss://nostr.oxtr.dev` — and custom relays configured in Settings
+replace the default list as a whole.
+
+- Records are NIP-01 signed events of regular (stored) kinds
+  1078 (mutable record), 1079 (announce), 1080 (immutable record)
+  and 1081 (signed endpoint record). Regular kinds are deliberate:
+  replaceable/addressable kinds key replacement on `created_at`
+  seconds, so a squatter who can derive a public slot could evict
+  the genuine record; regular events keep every version and the
+  client selects the highest inner sequence, preserving the old
+  slot semantics.
+- Author keys are per-slot derived secp256k1 keys (never the slot
+  seed, never the identity key), topic tags are hashed only, and
+  authority is the inner signed/sealed envelope verified on read —
+  a relay cannot forge a record. Payloads are opaque to relays.
+- A NIP-40 `expiration` tag is set, but expiry is advisory:
+  relays may keep events longer; retention is operator policy.
+- Publish: the event goes to every configured relay and the OK
+  count is the receipt; healthy means OKs from at least 5 relays.
+  Lookup: absence is claimed only after EOSE from a quorum of
+  relays; fewer answers means unknown, never absent.
+- Record values are capped at 8192 bytes; larger payloads are
+  chunked across records.
+- Metadata honesty: relays see connecting IP, timing, event kind,
+  hashed topic and size. They do not see plaintext. This is
+  federated third-party storage, not zero infrastructure, and not
+  anonymity.
+- Force-stop wake is unchanged: relays storing a deposit do not
+  wake a force-stopped app.
+
+Full record: `docs/audit/nostr-relay-replacement-2026-12-26.md`.
 
 ## Group flow
 
@@ -156,10 +215,11 @@ small and testable.
 4. ICE candidates are exchanged the same way.
 5. Media flows directly peer to peer (Opus audio, video up to 4K).
 6. No call STUN/TURN server is contacted by default; a user may
-   opt in or configure their own. (Node bind in DHT mode does
-   probe public Google/Cloudflare STUN once at launch for the
-   reflexive dial address — disclosed in Settings and README;
-   DHT off stops it.)
+   opt in or configure their own. (Node bind with relay discovery
+   on does probe public Google/Cloudflare STUN once at launch for
+   the reflexive dial address — disclosed in Settings and README;
+   discovery off stops it.) Call signalling itself rides the P2P
+   path / relay mailbox deposits, not a call server.
 
 ## Media
 
@@ -256,7 +316,8 @@ build commands, permissions, icon, and limits — is in
   prompt uses.
 - There is no LAN/mDNS discovery (removed 2026-12-20 by owner
   directive): rendezvous is invite/QR/username plus the public
-  BitTorrent DHT only, online P2P.
+  Nostr WSS relays only (2026-12-26, replacing the public
+  BitTorrent DHT), online P2P for live traffic.
 - Not yet proven: no APK has been built or run (no NDK in this
   sandbox; the CI `android-apk` job is the first real build), the
   Android camera/mic/screen capture backend is not built yet. CI
@@ -271,13 +332,18 @@ build commands, permissions, icon, and limits — is in
 | Active MITM | Hybrid signatures + Noise IK + safety numbers |
 | Quantum computer | ML-KEM-768 + ML-DSA-65 (NIST PQC) |
 | Key compromise | Double Ratchet (forward secrecy + post-compromise) |
-| Metadata collection | No server, no account, no phone number |
+| Metadata collection | No Aether server, no account, no phone number; but public Nostr relays see IP, timing, kind, hashed topic, size (payloads sealed/opaque, topic tags hashed, per-slot derived author keys) |
 | Device compromise | Encrypted local store (key in OS keychain, 0600 file fallback) |
-| Relay compromise | Relay sees only encrypted QUIC packets |
+| Nostr relay compromise / retention | Relay holds only sealed, inner-signed events and cannot forge records (inner envelope verified on read); it can drop, delay, log metadata, or keep events past the advisory NIP-40 expiry — retention is operator policy |
+| Peer-relay compromise | Peer relay sees only encrypted QUIC packets |
 
 ## What is NOT in scope
 
-- Large-group fan-out, message history sync, multi-device sync.
-- Push notifications (there is no server to push from).
-- Phone-number / SMS onboarding (there is no phone number).
-- Moderation / abuse reporting infrastructure (there is no server).
+- Large-group fan-out beyond what mesh bandwidth actually carries.
+- Aether-operated infrastructure of any kind: no accounts, no
+  phone-number / SMS onboarding, no Aether message/call/push server.
+  (Push wake, where present, is peer/distributor based and its
+  force-stop limits are unchanged by the Nostr relay switch; public
+  relays cannot wake a force-stopped app.)
+- Moderation / abuse reporting infrastructure (there is no Aether
+  server; public relay operators set their own policies).

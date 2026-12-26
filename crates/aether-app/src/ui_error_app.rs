@@ -314,8 +314,8 @@ pub(crate) const fn localized(key: StringKey, bn: bool) -> &'static str {
         ),
         #[cfg(test)]
         StringKey::ConnDhtUnreachable => (
-            "▲ DHT unreachable — direct delivery may still work",
-            "▲ DHT পাওয়া যাচ্ছে না — সরাসরি পাঠানো তবু চলতে পারে",
+            "▲ Nostr relays unreachable — direct delivery may still work",
+            "▲ Nostr রিলে পাওয়া যাচ্ছে না — সরাসরি পাঠানো তবু চলতে পারে",
         ),
         #[cfg(test)]
         StringKey::ConnPeerOffline => (
@@ -325,7 +325,7 @@ pub(crate) const fn localized(key: StringKey, bn: bool) -> &'static str {
         #[cfg(test)]
         StringKey::ConnOnline => ("● Online", "● অনলাইন"),
         StringKey::Local => ("{n} waiting on this device", "{n}টি এই ডিভাইসে অপেক্ষমাণ"),
-        StringKey::Mailbox => ("{n} on DHT mailbox", "{n}টি DHT mailbox-এ"),
+        StringKey::Mailbox => ("{n} on Nostr relay mailbox", "{n}টি Nostr রিলে mailbox-এ"),
         StringKey::Relay => ("{n} waiting for peer relay", "{n}টি পিয়ার রিলের অপেক্ষায়"),
         StringKey::WaitingTitle => ("Waiting to send", "পাঠানোর অপেক্ষায়"),
         #[cfg(test)]
@@ -613,12 +613,12 @@ impl UiError {
         Cow::Borrowed(match (self, bn) {
             (Self::DeviceOffline, false) => "This device is offline",
             (Self::DeviceOffline, true) => "এই ডিভাইস অফলাইন",
-            (Self::DhtUnreachable, false) => "The public DHT cannot be reached",
-            (Self::DhtUnreachable, true) => "পাবলিক DHT পাওয়া যাচ্ছে না",
+            (Self::DhtUnreachable, false) => "The public Nostr relays cannot be reached",
+            (Self::DhtUnreachable, true) => "পাবলিক Nostr রিলে পাওয়া যাচ্ছে না",
             (Self::PeerOffline, false) => "The peer is offline",
             (Self::PeerOffline, true) => "পিয়ার অফলাইন",
-            (Self::NoCandidate, false) => "no DHT address for peer",
-            (Self::NoCandidate, true) => "peer-এর DHT address পাওয়া যায়নি",
+            (Self::NoCandidate, false) => "no relay address for peer",
+            (Self::NoCandidate, true) => "peer-এর relay address পাওয়া যায়নি",
             (Self::IdentityDialFailed, false) => "identity dial failed",
             (Self::IdentityDialFailed, true) => "identity dial করা যায়নি",
             (Self::HandshakeDialFailed, false) => "handshake dial failed",
@@ -653,18 +653,18 @@ impl UiError {
             // inside 360px with code + age + dial secondary.
             (Self::DepositNoFingerprint, false) => "no invite fingerprint",
             (Self::DepositNoFingerprint, true) => "invite fingerprint নেই",
-            (Self::DepositPublishing, false) => "publishing deposit to DHT",
-            (Self::DepositPublishing, true) => "DHT-তে deposit প্রকাশ হচ্ছে",
-            (Self::DepositPutFailed, false) => "deposit not stored on DHT",
-            (Self::DepositReadbackFailed, false) => "deposit read-back failed on DHT",
-            (Self::DepositPutFailed, true) => "deposit DHT-তে জমা হয়নি",
-            (Self::DepositReadbackFailed, true) => "DHT-তে deposit read-back যাচাই হয়নি",
-            (Self::DepositWaitingResponse, false) => "deposit on DHT, awaiting reply",
-            (Self::DepositWaitingResponse, true) => "deposit DHT-তে আছে, উত্তরের অপেক্ষায়",
+            (Self::DepositPublishing, false) => "publishing deposit to Nostr relays",
+            (Self::DepositPublishing, true) => "Nostr রিলেতে deposit প্রকাশ হচ্ছে",
+            (Self::DepositPutFailed, false) => "deposit not stored on Nostr relays",
+            (Self::DepositReadbackFailed, false) => "deposit read-back failed on Nostr relays",
+            (Self::DepositPutFailed, true) => "deposit Nostr রিলেতে জমা হয়নি",
+            (Self::DepositReadbackFailed, true) => "Nostr রিলেতে deposit read-back যাচাই হয়নি",
+            (Self::DepositWaitingResponse, false) => "deposit on Nostr relays, awaiting reply",
+            (Self::DepositWaitingResponse, true) => "deposit Nostr রিলেতে আছে, উত্তরের অপেক্ষায়",
             (Self::DepositFetchFailed, false) => "identity record fetch failed",
             (Self::DepositFetchFailed, true) => "identity record আনা যায়নি",
-            (Self::RecordNotFound, false) => "identity record not on DHT yet",
-            (Self::RecordNotFound, true) => "identity record এখনো DHT-তে নেই",
+            (Self::RecordNotFound, false) => "identity record not on Nostr relays yet",
+            (Self::RecordNotFound, true) => "identity record এখনো Nostr রিলেতে নেই",
             (Self::RecordInvalid, false) => "identity record unverified",
             (Self::RecordInvalid, true) => "identity record যাচাই হয়নি",
             (Self::DepositSealFailed, false) => "could not seal deposit",
@@ -678,8 +678,8 @@ impl UiError {
             (Self::DepositSuppressed, true) => "deposit অপেক্ষমাণ, dial থামানো",
             (Self::DepositUnpublished, false) => "deposit not published yet",
             (Self::DepositUnpublished, true) => "deposit এখনো প্রকাশ হয়নি",
-            (Self::DhtOff, false) => "DHT discovery is off in Settings",
-            (Self::DhtOff, true) => "Settings-এ DHT discovery বন্ধ",
+            (Self::DhtOff, false) => "Nostr relay discovery is off in Settings",
+            (Self::DhtOff, true) => "Settings-এ Nostr রিলে আবিষ্কার বন্ধ",
             (Self::NoAttemptYet, false) => "no attempt has failed yet",
             (Self::NoAttemptYet, true) => "এখনো কোনো চেষ্টা ব্যর্থ হয়নি",
             (Self::InvalidInput, false) => "That input is not valid",
@@ -750,8 +750,10 @@ impl UiError {
             "This device is offline" | "■ Device offline — messages stay queued on this phone" => {
                 Self::DeviceOffline
             }
-            "The public DHT cannot be reached"
-            | "▲ DHT unreachable — direct delivery may still work" => Self::DhtUnreachable,
+            "The public Nostr relays cannot be reached"
+            | "▲ Nostr relays unreachable — direct delivery may still work" => {
+                Self::DhtUnreachable
+            }
             "The peer is offline"
             | "Peer offline — retrying"
             | "○ Peer offline — queued messages deliver when they return" => Self::PeerOffline,
@@ -1203,7 +1205,7 @@ mod tests {
                 UiAction::CheckConnection,
             ),
             (
-                "▲ DHT unreachable — direct delivery may still work",
+                "▲ Nostr relays unreachable — direct delivery may still work",
                 UiError::DhtUnreachable,
                 UiAction::CheckConnection,
             ),
@@ -1345,11 +1347,11 @@ mod tests {
         };
         assert_eq!(
             counts.summary(false),
-            "Waiting to send: 2 waiting on this device · 1 on DHT mailbox · 3 waiting for peer relay"
+            "Waiting to send: 2 waiting on this device · 1 on Nostr relay mailbox · 3 waiting for peer relay"
         );
         assert_eq!(
             counts.summary(true),
-            "পাঠানোর অপেক্ষায়: ২টি এই ডিভাইসে অপেক্ষমাণ · ১টি DHT mailbox-এ · ৩টি পিয়ার রিলের অপেক্ষায়"
+            "পাঠানোর অপেক্ষায়: ২টি এই ডিভাইসে অপেক্ষমাণ · ১টি Nostr রিলে mailbox-এ · ৩টি পিয়ার রিলের অপেক্ষায়"
         );
     }
 

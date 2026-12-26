@@ -390,21 +390,21 @@ pub fn summarise(entries: &[SeedEntry], book: &StorageHealthBook) -> StorageHeal
 pub fn health_summary(summary: &StorageHealthSummary, bn: bool) -> String {
     if summary.waiting == 0 {
         return if bn {
-            "DHT মেইলবক্স: অপেক্ষমাণ বার্তা নেই".to_string()
+            "Nostr রিলে মেইলবক্স: অপেক্ষমাণ বার্তা নেই".to_string()
         } else {
-            "DHT mailbox: no waiting messages".to_string()
+            "Nostr relay mailbox: no waiting messages".to_string()
         };
     }
     match summary.min_stored_at {
         None => {
             if bn {
                 format!(
-                    "DHT মেইলবক্স: {}টি অপেক্ষমাণ · সংরক্ষণের অবস্থা এখনো জানা নেই",
+                    "Nostr রিলে মেইলবক্স: {}টি অপেক্ষমাণ · সংরক্ষণের অবস্থা এখনো জানা নেই",
                     summary.waiting
                 )
             } else {
                 format!(
-                    "DHT mailbox: {} waiting · storage not measured yet",
+                    "Nostr relay mailbox: {} waiting · storage not measured yet",
                     summary.waiting
                 )
             }
@@ -412,12 +412,12 @@ pub fn health_summary(summary: &StorageHealthSummary, bn: bool) -> String {
         Some(min) => {
             if bn {
                 format!(
-                    "DHT মেইলবক্স: {}টি অপেক্ষমাণ · সবচেয়ে দুর্বল কপি {}টি নোডে · {}টি ঝুঁকিতে · {}বার পুনঃসিড",
+                    "Nostr রিলে মেইলবক্স: {}টি অপেক্ষমাণ · সবচেয়ে দুর্বল কপি {}টি রিলেতে · {}টি ঝুঁকিতে · {}বার পুনঃপ্রকাশ",
                     summary.waiting, min, summary.at_risk, summary.total_reseeds
                 )
             } else {
                 format!(
-                    "DHT mailbox: {} waiting · weakest copy on {} nodes · {} at risk · {} re-seeds",
+                    "Nostr relay mailbox: {} waiting · weakest copy on {} relays · {} at risk · re-published {} times",
                     summary.waiting, min, summary.at_risk, summary.total_reseeds
                 )
             }

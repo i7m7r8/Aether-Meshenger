@@ -1,9 +1,11 @@
 # AetherMesh — Pure P2P Messenger (Rust)
 
-> **Quantum-resistant • Zero infrastructure • Signal-like UI • EN + বাংলা**
+> **Quantum-resistant • No Aether server • Signal-like UI • EN + বাংলা**
 >
 > Pure Rust core + Slint UI, cross-platform. No accounts, no phone
-> number, no message server, no call server.
+> number, no Aether-operated message or call server. Rendezvous and
+> offline mailbox records are sealed blobs stored on public Nostr
+> WSS relays run by independent operators (see below).
 >
 > বাংলা সংস্করণ: [README.bn.md](README.bn.md)
 
@@ -27,21 +29,34 @@ AetherMesh is **free software, free forever**: licensed under
 [GPL-3.0-or-later](LICENSE), full source in this repository, no
 proprietary component, no tracking, no ads, no telemetry.
 
-- **Truly serverless.** No AetherMesh server exists: no accounts,
-  no phone number, no message/call server. Your identity is your
-  public key. Messages and calls go peer to peer over iroh QUIC;
-  rendezvous uses the public BitTorrent Mainline DHT (BEP5/BEP44,
-  pkarr records) like Jami. There is no LAN discovery: the app is
-  online-only. A relay is used only if
-  you opt in or configure your own, and it forwards encrypted
-  packets only.
-- **Default-on network contacts, all disclosed in Settings:** DHT
-  discovery (signed pkarr record with direct addresses and push
-  wake endpoint; can be turned off), a launch STUN reflexive probe
-  to public Google/Cloudflare servers while DHT is on, a GitHub
+- **No AetherMesh server — but not "nothing is stored anywhere".**
+  No AetherMesh server exists: no accounts, no phone number, no
+  Aether-operated message/call server. Your identity is your public
+  key. Live messages and calls go peer to peer over iroh QUIC.
+  Rendezvous, username lookup, first-contact deposits and the
+  offline mailbox use public Nostr relays over WSS (owner directive
+  2026-12-26, replacing the public BitTorrent Mainline DHT): eight
+  default relays (`relay.damus.io`, `nos.lol`, `relay.primal.net`,
+  `relay.snort.social`, `relay.nostr.net`, `nostr.mom`,
+  `offchain.pub`, `nostr.oxtr.dev`), replaceable as a whole list by
+  custom relays in Settings. Those relays **do store** the signed
+  events (NIP-01 kinds 1078–1081) we publish; the payloads are
+  sealed/inner-signed and opaque to them, topic tags are hashed,
+  and author keys are per-slot derived secp256k1 keys, but a relay
+  still sees your IP, timing, event kind, hashed topic and size,
+  and how long it keeps events is its operator's policy (the
+  NIP-40 expiry we set is advisory, not a deletion guarantee).
+  There is no LAN discovery: the app is online-only. A peer relay
+  for call/media forwarding is separate and is used only if you
+  opt in or configure your own; it forwards encrypted packets only.
+- **Default-on network contacts, all disclosed in Settings:**
+  Nostr-relay discovery/mailbox (signed endpoint record with direct
+  addresses and push wake endpoint, published to the relays above;
+  can be turned off), a launch STUN reflexive probe
+  to public Google/Cloudflare servers while discovery is on, a GitHub
   Releases update check at launch, and UnifiedPush wake
-  registration if a distributor is installed. Relay and call STUN
-  are opt-in. There is no Firebase/FCM in core messaging.
+  registration if a distributor is installed. Peer relay and call
+  STUN are opt-in (the Nostr relays above are default-on). There is no Firebase/FCM in core messaging.
 - **Quantum-resistant crypto.** Hybrid ML-KEM-768 + X25519 key
   agreement, ML-DSA-65 + Ed25519 signatures, Double Ratchet,
   Noise IK, ChaCha20-Poly1305, BLAKE3 — pure Rust in
@@ -56,7 +71,7 @@ proprietary component, no tracking, no ads, no telemetry.
 ### Messaging
 - 1:1, group and channel chats; contact request → accept is
   enough (no two-sided verification); optional `name.42` username
-  published/looked up on the DHT (identity is still the key).
+  published/looked up via the Nostr relays (identity is still the key).
 - Text, image, video, voice, file, GIF, sticker, replies,
   reactions, polls, edit/delete (for me + for everyone), pin,
   forward, multi-select, view-once, disappearing messages,
@@ -67,14 +82,24 @@ proprietary component, no tracking, no ads, no telemetry.
   negotiation, safety numbers with change alerts, signed key
   rotation to a new device, app lock (PIN/biometric), registration
   lock, screenshot block, incognito keyboard.
-- **Offline delivery without a server:** encrypted, chunked
-  public-DHT mailbox (BEP44) for messages, media, stories, SOS,
-  group/channel media and key-rotation gossip. The sender may go
-  offline; the receiver fetches and decrypts on coming online. A
-  storage-check helper verifies deposits and re-seeds before
-  expiry. Honest limits: ~1 KB per DHT record (large files mean
-  many records and can be slow), DHT retention is best-effort,
-  no 100% delivery guarantee.
+- **Offline delivery via public Nostr relays:** encrypted, chunked
+  relay mailbox (regular stored NIP-01 events, kinds 1078–1081 —
+  deliberately not replaceable/addressable kinds, so a squatter
+  cannot evict a genuine record by re-publishing its slot) for
+  messages, media, stories, SOS, group/channel media and
+  key-rotation gossip. The sender may go offline; the receiver
+  fetches and decrypts on coming online. A publish counts as
+  healthy only with OK receipts from at least 5 relays, and
+  "not found" is claimed only after EOSE answers from a quorum of
+  relays — fewer answers means unknown, never absent. A
+  storage-check helper verifies deposits and re-publishes before
+  expiry. Honest limits: records are capped at 8192 bytes (large
+  files mean many records and can be slow), relay retention is
+  operator policy and best-effort, NIP-40 expiry is advisory,
+  relays see IP/timing/hashed-topic/size metadata, and there is
+  no 100% delivery guarantee. Force-stop wake behaviour is
+  unchanged by the relay switch: a force-stopped app still cannot
+  be woken by relays alone.
 - Search: indexed word + trigram + typo-tolerant smart search,
   filter chips (sender/date/type), per-message snippets with
   jump-to-message, saved/recent searches. BN↔EN dictionary with
@@ -127,8 +152,8 @@ No fixed product caps (Jami-style): group/channel size, group-call
 participants, contacts, linked devices, poll options, scheduled
 messages and file size are uncapped; capacity adapts to device,
 network and storage. Remaining bounds are anti-DoS safety
-(transport/reassembly, flood guards) and protocol formats (DHT
-record size, identifier formats). See `docs/audit/unlimited-*.md`.
+(transport/reassembly, flood guards) and protocol formats (relay
+record size cap of 8192 bytes, identifier formats). See `docs/audit/unlimited-*.md`.
 Hard CGNAT on both sides uses a volunteer contact as call relay
 when one is online and known; with no volunteer reachable the
 call still cannot connect. Group calls are
@@ -184,9 +209,9 @@ aether-rust/
 ├── rust-toolchain.toml         # pinned Rust 1.100.1
 ├── crates/
 │   ├── aether-crypto/          # hybrid PQC, ratchet, Noise IK, AEAD
-│   ├── aether-p2p/             # iroh QUIC, DHT, discovery
+│   ├── aether-p2p/             # iroh QUIC, Nostr WSS relays, discovery
 │   ├── aether-store/           # encrypted redb store
-│   ├── aether-messaging/       # messages, groups, channels, DHT mailbox
+│   ├── aether-messaging/       # messages, groups, channels, relay mailbox
 │   ├── aether-media/           # WebRTC, Opus, video, calls
 │   ├── aether-push/            # push wake (no FCM in core messaging)
 │   ├── aether-app/             # Slint UI + Android glue (Java, minimal)
@@ -203,7 +228,10 @@ aether-rust/
 
 - Compare safety numbers out of band; if they change, stop and
   re-verify (the app alerts on change).
-- A relay, if enabled, forwards encrypted packets only.
+- Public Nostr relays store sealed, opaque events only, but see
+  IP, timing, kind, hashed topic and size; retention is operator
+  policy. A peer relay, if enabled, forwards encrypted packets only.
+  Design and limits: `docs/audit/nostr-relay-replacement-2026-12-26.md`.
 - Report security issues privately; do not open a public issue
   with exploit details.
 

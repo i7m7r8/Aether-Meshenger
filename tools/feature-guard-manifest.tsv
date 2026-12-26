@@ -308,7 +308,7 @@ crates/aether-p2p/src/relay_router.rs	414
 crates/aether-p2p/src/rendezvous.rs	1458
 crates/aether-p2p/src/search.rs	211
 crates/aether-p2p/src/strict_verify.rs	155
-crates/aether-p2p/src/stun.rs	372
+crates/aether-p2p/src/stun.rs	468
 crates/aether-p2p/src/swarm_maintainer.rs	229
 crates/aether-p2p/src/swarm_topology.rs	186
 crates/aether-p2p/src/transport.rs	130

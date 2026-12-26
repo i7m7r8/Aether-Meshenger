@@ -2,7 +2,7 @@
 //!
 //! Why: with relay disabled, iroh has no QAD probe (QAD runs over a
 //! relay connection), so a phone behind CGNAT would publish only
-//! its private/CGNAT interface address in the DHT record —
+//! its private/CGNAT interface address in the relay record —
 //! undialable from another network. A STUN binding request tells
 //! us the reflexive (server-observed) `ip:port` of our NAT mapping.
 //!
@@ -12,15 +12,16 @@
 //! created for `local:42420` is the same mapping iroh then uses
 //! when it binds 42420, and outbound QUIC traffic keeps it alive.
 //! The reflexive address is handed to iroh via
-//! `Endpoint::add_external_addr`, so it is published in the DHT
+//! `Endpoint::add_external_addr`, so it is published in the relay
 //! record and used for hole-punching. If the canonical bind falls
 //! back to an ephemeral port, the probed mapping no longer matches
 //! the endpoint socket and the reflexive address is *not*
 //! published (honest, not a guess) — peer-observed addresses
 //! (see `Node::observed_peer_addrs`) remain as the fallback.
 //!
-//! STUN servers are well-known hosts contacted only in DHT mode
-//! (which already contacts DHT bootstrap nodes) or on explicit
+//! STUN servers are well-known hosts contacted only in relay
+//! discovery mode (which already contacts Nostr relays) or on
+//! explicit
 //! request; `Local` mode never probes. A STUN server learns our
 //! public IP and that we probed — nothing else; it cannot read or
 //! relay messages. No relay is involved.
@@ -43,6 +44,24 @@ use crate::endpoints::CANONICAL_PORT;
 /// live on change; probes after the change use it.
 static CUSTOM_STUN_SERVERS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
 
+/// A STUN entry is `host:port` (hostname or IP literal).
+/// Kept independent of the relay-URL validator: STUN
+/// servers are not Nostr relays.
+#[must_use]
+pub fn is_valid_stun_entry(entry: &str) -> bool {
+    let Some((host, port)) = entry.rsplit_once(':') else {
+        return false;
+    };
+    if host.is_empty()
+        || host.contains(char::is_whitespace)
+        || host.contains('/')
+        || host.contains('@')
+    {
+        return false;
+    }
+    matches!(port.parse::<u16>(), Ok(p) if p != 0)
+}
+
 // slice8: custom STUN sanitize.
 /// Validate custom STUN `host:port` entries: trim, drop
 /// invalid, deduplicate (first wins), cap 8. Pure.
@@ -54,7 +73,7 @@ pub fn sanitize_stun_entries(entries: &[String]) -> Vec<String> {
             break;
         }
         let entry = entry.trim().to_string();
-        if crate::dht::is_valid_bootstrap_entry(&entry) && !accepted.contains(&entry) {
+        if is_valid_stun_entry(&entry) && !accepted.contains(&entry) {
             accepted.push(entry);
         }
     }
@@ -87,10 +106,7 @@ pub fn invalid_stun_entries(entries: &[String]) -> Vec<String> {
     let mut invalid: Vec<String> = Vec::new();
     for entry in entries {
         let entry = entry.trim().to_string();
-        if !entry.is_empty()
-            && !crate::dht::is_valid_bootstrap_entry(&entry)
-            && !invalid.contains(&entry)
-        {
+        if !entry.is_empty() && !is_valid_stun_entry(&entry) && !invalid.contains(&entry) {
             invalid.push(entry);
         }
     }

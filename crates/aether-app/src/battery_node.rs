@@ -270,12 +270,12 @@ impl NodeSchedule {
             NodeMode::Full | NodeMode::Balanced => None,
             NodeMode::Saver | NodeMode::Critical => Some(if bn {
                 format!(
-                    "ব্যাটারি বাঁচাতে node ধীরে চলছে ({}): DHT announce প্রায় প্রতি {announce_min} মিনিটে, presence heartbeat ও peer lookup ধীর — মাঝে মাঝে last-seen দেখাতে পারে। 1 MiB-এর বড় ফাইল/মিডিয়া অপেক্ষা করবে, ছোট মেসেজ সঙ্গে সঙ্গে যাবে। অ্যাপ বন্ধ থাকলে কোনো background service node চালু রাখে না; delivery UnifiedPush wake বা পরের বার অ্যাপ খোলার উপর নির্ভর করে।",
+                    "ব্যাটারি বাঁচাতে node ধীরে চলছে ({}): Nostr রিলে announce প্রায় প্রতি {announce_min} মিনিটে, presence heartbeat ও peer lookup ধীর — মাঝে মাঝে last-seen দেখাতে পারে। 1 MiB-এর বড় ফাইল/মিডিয়া অপেক্ষা করবে, ছোট মেসেজ সঙ্গে সঙ্গে যাবে। অ্যাপ বন্ধ থাকলে কোনো background service node চালু রাখে না; delivery UnifiedPush wake বা পরের বার অ্যাপ খোলার উপর নির্ভর করে।",
                     self.mode.label()
                 )
             } else {
                 format!(
-                    "Node slowed to save battery ({}): DHT announce about every {announce_min} min, presence heartbeats and peer lookups stretched — peers may see last-seen between beats. Files/media over 1 MiB wait for better conditions; small messages go immediately. No background service keeps the node running while the app is closed; delivery then depends on a UnifiedPush wake or the next app open.",
+                    "Node slowed to save battery ({}): Nostr relay announce about every {announce_min} min, presence heartbeats and peer lookups stretched — peers may see last-seen between beats. Files/media over 1 MiB wait for better conditions; small messages go immediately. No background service keeps the node running while the app is closed; delivery then depends on a UnifiedPush wake or the next app open.",
                     self.mode.label()
                 )
             }),

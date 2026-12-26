@@ -309,7 +309,7 @@ mod tests {
             let descriptor =
                 SignedChannelDescriptor::sign(&meta(ChannelVisibility::Public), &owner, NOW)
                     .unwrap();
-            let chunks = descriptor.to_bytes().len().div_ceil(1000);
+            let chunks = descriptor.to_bytes().len().div_ceil(8192);
             assert_eq!(chunks, 7, "descriptor geometry changed; recount");
             let stats = store.stats();
             assert_eq!(stats.puts, (chunks + 1) as u64);

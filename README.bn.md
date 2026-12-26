@@ -1,9 +1,11 @@
 # AetherMesh — খাঁটি P2P মেসেঞ্জার (Rust)
 
-> **কোয়ান্টাম-প্রতিরোধী • কোনো সার্ভার নেই • Signal-এর মতো UI • EN + বাংলা**
+> **কোয়ান্টাম-প্রতিরোধী • Aether-এর নিজের সার্ভার নেই • Signal-এর মতো UI • EN + বাংলা**
 >
 > খাঁটি Rust core + Slint UI, সব প্ল্যাটফর্মে চলে। অ্যাকাউন্ট নেই,
-> ফোন নম্বর নেই, মেসেজ সার্ভার নেই, কল সার্ভার নেই।
+> ফোন নম্বর নেই, Aether-চালিত মেসেজ/কল সার্ভার নেই। Rendezvous ও
+> offline mailbox-এর sealed record স্বাধীন operator-দের public
+> Nostr WSS relay-তে থাকে (নিচে দেখুন)।
 >
 > English version: [README.md](README.md)
 
@@ -26,20 +28,34 @@ AetherMesh **ফ্রি সফটওয়্যার, চিরদিন ফ
 [GPL-3.0-or-later](LICENSE), পুরো source এই repository-তে,
 proprietary কিছু নেই, tracking নেই, বিজ্ঞাপন নেই, telemetry নেই।
 
-- **সত্যিই serverless।** AetherMesh-এর কোনো সার্ভার নেই:
-  অ্যাকাউন্ট নেই, ফোন নম্বর নেই, মেসেজ/কল সার্ভার নেই। আপনার
-  পরিচয়ই আপনার public key। মেসেজ ও কল iroh QUIC দিয়ে সরাসরি
-  peer-to-peer যায়; খোঁজাখুঁজি (rendezvous) হয় public BitTorrent
-  Mainline DHT দিয়ে (BEP5/BEP44, pkarr record), Jami-র মতো, সঙ্গে
-  LAN discovery নেই, শুধু online DHT। Relay শুধু আপনি চালু করলে বা নিজেরটা দিলে ব্যবহৃত
-  হয়, আর তা শুধু encrypted packet পাঠায়।
+- **AetherMesh-এর নিজের সার্ভার নেই — কিন্তু "কোথাও কিছুই
+  জমা থাকে না" তা নয়।** অ্যাকাউন্ট নেই, ফোন নম্বর নেই,
+  Aether-চালিত মেসেজ/কল সার্ভার নেই। আপনার পরিচয়ই আপনার public
+  key। Live মেসেজ ও কল iroh QUIC দিয়ে সরাসরি peer-to-peer যায়।
+  Rendezvous, username lookup, first-contact deposit ও offline
+  mailbox চলে public Nostr relay দিয়ে WSS-এ (মালিকের নির্দেশ
+  2026-12-26; আগের public BitTorrent Mainline DHT বদলে): default
+  আটটি relay (`relay.damus.io`, `nos.lol`, `relay.primal.net`,
+  `relay.snort.social`, `relay.nostr.net`, `nostr.mom`,
+  `offchain.pub`, `nostr.oxtr.dev`); Settings-এ custom relay দিলে
+  পুরো default তালিকাই বদলে যায়। এই relay-গুলো আমাদের পাঠানো
+  signed event (NIP-01 kind 1078–1081) **জমা রাখে**; payload sealed/
+  inner-signed ও তাদের কাছে opaque, topic tag hashed, author key
+  প্রতি slot-এর জন্য derived secp256k1 — তবু relay আপনার IP, timing,
+  event kind, hashed topic ও size দেখে, আর কতদিন রাখবে তা operator-এর
+  policy (আমাদের দেওয়া NIP-40 expiry advisory, মুছে ফেলার গ্যারান্টি
+  নয়)। LAN discovery নেই; app শুধু online। Call/media forwarding-এর
+  peer relay আলাদা জিনিস — শুধু আপনি চালু করলে বা নিজেরটা দিলে
+  ব্যবহৃত হয়, আর তা শুধু encrypted packet পাঠায়।
 - **Default-on network যোগাযোগ, সব Settings-এ জানানো আছে:**
-  DHT discovery (signed pkarr record-এ direct address, LAN address
-  ও push wake endpoint থাকে; বন্ধ করা যায়), DHT চালু থাকলে
+  Nostr-relay discovery/mailbox (signed endpoint record-এ direct
+  address ও push wake endpoint থাকে, উপরের relay-গুলোতে publish
+  হয়; বন্ধ করা যায়), discovery চালু থাকলে
   launch-এ public Google/Cloudflare STUN probe
   (endpoint id + identity fingerprint), launch-এ GitHub Releases
   update check, আর UnifiedPush distributor থাকলে wake
-  registration। Relay ও call STUN opt-in। Core messaging-এ
+  registration। Peer relay ও call STUN opt-in (উপরের Nostr relay
+  default-on)। Core messaging-এ
   Firebase/FCM নেই।
 - **কোয়ান্টাম-প্রতিরোধী ক্রিপ্টো।** Hybrid ML-KEM-768 + X25519
   key agreement, ML-DSA-65 + Ed25519 signature, Double Ratchet,
@@ -54,7 +70,7 @@ proprietary কিছু নেই, tracking নেই, বিজ্ঞাপন
 
 ### মেসেজিং
 - 1:1, group ও channel চ্যাট; contact request → accept-ই যথেষ্ট
-  (দুই দিক থেকে verify লাগে না); ঐচ্ছিক `name.42` username DHT-তে
+  (দুই দিক থেকে verify লাগে না); ঐচ্ছিক `name.42` username Nostr relay-তে
   publish/lookup হয় (পরিচয় তবু key-ই)।
 - Text, ছবি, ভিডিও, voice, file, GIF, sticker, reply, reaction,
   poll, edit/delete (নিজের জন্য + সবার জন্য), pin, forward,
@@ -66,14 +82,22 @@ proprietary কিছু নেই, tracking নেই, বিজ্ঞাপন
   negotiation, safety number ও বদলালে alert, নতুন device-এ
   signed key rotation, app lock (PIN/বায়োমেট্রিক), registration
   lock, screenshot block, incognito keyboard।
-- **সার্ভার ছাড়াই offline delivery:** encrypted, chunk করা
-  public-DHT mailbox (BEP44) — মেসেজ, media, story, SOS,
-  group/channel media ও key-rotation gossip-এর জন্য। Sender
-  offline হয়ে যেতে পারে; receiver online হলেই fetch করে
-  decrypt করে দেখবে। Storage-check helper deposit যাচাই করে
-  expiry-র আগে আবার seed করে। সৎ সীমা: প্রতি DHT record ~1 KB
-  (বড় file মানে অনেক record, ধীর হতে পারে), DHT retention
-  best-effort, ১০০% delivery-র গ্যারান্টি নেই।
+- **Public Nostr relay দিয়ে offline delivery:** encrypted, chunk
+  করা relay mailbox (regular stored NIP-01 event, kind 1078–1081 —
+  ইচ্ছে করেই replaceable/addressable kind নয়, যাতে squatter slot
+  আবার publish করে আসল record সরিয়ে দিতে না পারে) — মেসেজ, media,
+  story, SOS, group/channel media ও key-rotation gossip-এর জন্য।
+  Sender offline হয়ে যেতে পারে; receiver online হলেই fetch করে
+  decrypt করে দেখবে। অন্তত ৫টি relay থেকে OK receipt এলেই publish
+  healthy ধরা হয়, আর relay-দের quorum EOSE উত্তর দিলেই কেবল
+  "পাওয়া যায়নি" বলা হয় — কম উত্তর মানে unknown, absent নয়।
+  Storage-check helper deposit যাচাই করে expiry-র আগে আবার publish
+  করে। সৎ সীমা: প্রতি record সর্বোচ্চ 8192 byte (বড় file মানে অনেক
+  record, ধীর হতে পারে), relay retention operator policy ও
+  best-effort, NIP-40 expiry advisory, relay IP/timing/hashed-topic/
+  size metadata দেখে, ১০০% delivery-র গ্যারান্টি নেই। Force-stop
+  wake আচরণ relay বদলে বদলায়নি: force-stopped app শুধু relay দিয়ে
+  জাগানো যায় না।
 - Search: indexed word + trigram + typo-tolerant smart search,
   filter chip (sender/date/type), প্রতি মেসেজের snippet ও
   jump-to-message, saved/recent search। BN↔EN dictionary ও
@@ -124,7 +148,7 @@ proprietary কিছু নেই, tracking নেই, বিজ্ঞাপন
 option, scheduled message ও file size — কোনোটারই cap নেই;
 ক্ষমতা device, network ও storage অনুযায়ী বদলায়। যা থাকে তা
 anti-DoS safety bound (transport/reassembly, flood guard) আর
-protocol format (DHT record-এর আকার, identifier format)।
+protocol format (relay record-এর 8192-byte cap, identifier format)।
 দেখুন `docs/audit/unlimited-*.md`। দুই দিকেই hard CGNAT হলে
 relay লাগতে পারে; group call bandwidth-এ সীমিত, কৃত্রিম
 সংখ্যায় নয়।
@@ -179,9 +203,9 @@ aether-rust/
 ├── rust-toolchain.toml         # pinned Rust 1.100.1
 ├── crates/
 │   ├── aether-crypto/          # hybrid PQC, ratchet, Noise IK, AEAD
-│   ├── aether-p2p/             # iroh QUIC, DHT, discovery
+│   ├── aether-p2p/             # iroh QUIC, Nostr WSS relay, discovery
 │   ├── aether-store/           # encrypted redb store
-│   ├── aether-messaging/       # মেসেজ, group, channel, DHT mailbox
+│   ├── aether-messaging/       # মেসেজ, group, channel, relay mailbox
 │   ├── aether-media/           # WebRTC, Opus, ভিডিও, কল
 │   ├── aether-push/            # push wake (core messaging-এ FCM নেই)
 │   ├── aether-app/             # Slint UI + Android glue (অল্প Java)
@@ -198,7 +222,10 @@ aether-rust/
 
 - Safety number অন্য মাধ্যমে মিলিয়ে নিন; বদলালে থামুন ও আবার
   verify করুন (app বদলালে alert দেয়)।
-- Relay চালু থাকলেও তা শুধু encrypted packet পাঠায়।
+- Public Nostr relay শুধু sealed, opaque event জমা রাখে, কিন্তু IP,
+  timing, kind, hashed topic ও size দেখে; retention operator policy।
+  Peer relay চালু থাকলেও তা শুধু encrypted packet পাঠায়। Design ও
+  সীমা: `docs/audit/nostr-relay-replacement-2026-12-26.md`।
 - নিরাপত্তা সমস্যা privately জানান; exploit-এর বিস্তারিত দিয়ে
   public issue খুলবেন না।
 

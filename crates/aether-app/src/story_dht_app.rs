@@ -236,9 +236,9 @@ pub(crate) fn health_summary(state: &AppState, bn: bool) -> String {
         .collect();
     if live.is_empty() {
         return if bn {
-            "কোনো স্টোরি DHT-তে সিড হচ্ছে না".to_string()
+            "কোনো স্টোরি Nostr রিলেতে প্রকাশিত হচ্ছে না".to_string()
         } else {
-            "No story copies seeded on the DHT".to_string()
+            "No story copies published to the Nostr relays".to_string()
         };
     }
     let published = live

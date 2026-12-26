@@ -512,7 +512,7 @@ mod tests {
     fn claim_round_trips_and_verifies() {
         let (claim, secret) = claim(1_800_000_000_000);
         let bytes = claim.encode_signed(&secret).unwrap();
-        assert!(bytes.len() <= 1000, "BEP44 value cap");
+        assert!(bytes.len() <= 8192, "relay record value cap");
         let decoded =
             UsernameClaim::decode_verified(&bytes, &Username::parse("imran.42").unwrap()).unwrap();
         assert_eq!(decoded, claim);

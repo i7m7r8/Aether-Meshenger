@@ -2717,7 +2717,7 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         "Recording video note — tap Note again to stop & send" => {
             Some("ভিডিও নোট রেকর্ড হচ্ছে — থামাতে ও পাঠাতে আবার Note ট্যাপ করুন")
         }
-        "Searching the DHT…" => Some("DHT-তে খোঁজা হচ্ছে…"),
+        "Searching the Nostr relays…" => Some("Nostr রিলেতে খোঁজা হচ্ছে…"),
         "Getting GPS fix…" => Some("GPS অবস্থান নেওয়া হচ্ছে…"),
         "Replying…" => Some("উত্তর দেওয়া হচ্ছে…"),
         "invalid group id" => Some("অবৈধ গ্রুপ আইডি"),
@@ -2738,22 +2738,22 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         }
         "you are already subscribed to this channel" => Some("আপনি ইতিমধ্যে এই চ্যানেলের সাবস্ক্রাইবার"),
         "that channel link is your own channel" => Some("এই চ্যানেল লিংকটি আপনার নিজের চ্যানেলের"),
-        "DHT discovery is off, so this public channel cannot be looked up — turn DHT discovery on in Settings, or ask an admin to invite you directly." => {
+        "Nostr relay discovery is off, so this public channel cannot be looked up — turn Nostr relay discovery on in Settings, or ask an admin to invite you directly." => {
             Some(
-                "DHT আবিষ্কার বন্ধ, তাই এই পাবলিক চ্যানেল খোঁজা যাচ্ছে না — সেটিংসে DHT চালু করুন, অথবা অ্যাডমিনকে সরাসরি আমন্ত্রণ পাঠাতে বলুন।",
+                "Nostr রিলে আবিষ্কার বন্ধ, তাই এই পাবলিক চ্যানেল খোঁজা যাচ্ছে না — সেটিংসে Nostr রিলে আবিষ্কার চালু করুন, অথবা অ্যাডমিনকে সরাসরি আমন্ত্রণ পাঠাতে বলুন।",
             )
         }
-        "channel lookup unavailable — the DHT could not start" => {
-            Some("চ্যানেল খোঁজা যাচ্ছে না — DHT শুরু হয়নি")
+        "channel lookup unavailable — the Nostr relays could not be reached" => {
+            Some("চ্যানেল খোঁজা যাচ্ছে না — Nostr রিলে পাওয়া যাচ্ছে না")
         }
-        "this channel was not found on the DHT — it may be private, its descriptor may have expired, or the owner has not published it yet. Ask an admin to invite you directly." => {
+        "this channel was not found on the Nostr relays — it may be private, its descriptor may have expired, or the owner has not published it yet. Ask an admin to invite you directly." => {
             Some(
-                "এই চ্যানেল DHT-তে পাওয়া যায়নি — এটি প্রাইভেট হতে পারে, বর্ণনার মেয়াদ শেষ হতে পারে, অথবা মালিক এখনো প্রকাশ করেননি। অ্যাডমিনকে সরাসরি আমন্ত্রণ পাঠাতে বলুন।",
+                "এই চ্যানেল Nostr রিলেতে পাওয়া যায়নি — এটি প্রাইভেট হতে পারে, বর্ণনার মেয়াদ শেষ হতে পারে, অথবা মালিক এখনো প্রকাশ করেননি। অ্যাডমিনকে সরাসরি আমন্ত্রণ পাঠাতে বলুন।",
             )
         }
-        "this channel's DHT descriptor failed verification and was rejected — ask an admin for a fresh link or a direct invite." => {
+        "this channel's relay descriptor failed verification and was rejected — ask an admin for a fresh link or a direct invite." => {
             Some(
-                "এই চ্যানেলের DHT বর্ণনা যাচাইয়ে ব্যর্থ হয়ে বাতিল হয়েছে — অ্যাডমিনের কাছে নতুন লিংক বা সরাসরি আমন্ত্রণ চান।",
+                "এই চ্যানেলের রিলে বর্ণনা যাচাইয়ে ব্যর্থ হয়ে বাতিল হয়েছে — অ্যাডমিনের কাছে নতুন লিংক বা সরাসরি আমন্ত্রণ চান।",
             )
         }
         "channel lookup timed out — check your connection and try again." => {
@@ -2957,9 +2957,9 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
             Some("ব্যবহারকারীর নামে .42-এর মতো নম্বর লাগবে (কমপক্ষে দুই অঙ্ক)।")
         }
         "That is not a valid username or username link." => Some("এটা বৈধ ব্যবহারকারীর নাম বা লিংক নয়।"),
-        "DHT discovery is off, so a username alone cannot be looked up — ask them for their username link or QR code, or turn DHT discovery on in Settings." => {
+        "Nostr relay discovery is off, so a username alone cannot be looked up — ask them for their username link or QR code, or turn Nostr relay discovery on in Settings." => {
             Some(
-                "DHT আবিষ্কার বন্ধ, তাই শুধু ব্যবহারকারীর নাম দিয়ে খোঁজা যাবে না — তাদের লিংক বা QR চান, অথবা Settings-এ DHT আবিষ্কার চালু করুন।",
+                "Nostr রিলে আবিষ্কার বন্ধ, তাই শুধু ব্যবহারকারীর নাম দিয়ে খোঁজা যাবে না — তাদের লিংক বা QR চান, অথবা Settings-এ Nostr রিলে আবিষ্কার চালু করুন।",
             )
         }
         "Push endpoint copied to clipboard." => Some("Push endpoint ক্লিপবোর্ডে কপি হয়েছে।"),
@@ -2979,8 +2979,8 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
             Some("যাচাই চিহ্ন সংরক্ষণ করা যায়নি — কন্ট্যাক্ট সংরক্ষণ করা যায়নি")
         }
         "Stories are not available yet." => Some("স্টোরি এখনো উপলব্ধ নয়।"),
-        "Settings saved. Relay and DHT changes apply after a restart." => {
-            Some("সেটিংস সংরক্ষিত। Relay ও DHT পরিবর্তন restart-এর পর কার্যকর হবে।")
+        "Settings saved. Relay changes apply after a restart." => {
+            Some("সেটিংস সংরক্ষিত। Relay পরিবর্তন restart-এর পর কার্যকর হবে।")
         }
         "Theme changed, but it could not be saved — it will reset on restart." => {
             Some("থিম বদলেছে, কিন্তু সংরক্ষণ করা যায়নি — restart-এ আগের মতো হয়ে যাবে।")
@@ -3075,11 +3075,11 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         "not a valid endpoint ID — paste the 64-hex-character ID" => {
             Some("বৈধ endpoint ID নয় — 64-hex অক্ষরের ID paste করুন")
         }
-        "DHT discovery is off — turn it on in Settings first" => {
-            Some("DHT আবিষ্কার বন্ধ — আগে Settings থেকে চালু করুন")
+        "Nostr relay discovery is off — turn it on in Settings first" => {
+            Some("Nostr রিলে আবিষ্কার বন্ধ — আগে Settings থেকে চালু করুন")
         }
-        "No peer with that ID on the DHT" => Some("ওই ID-র পিয়ার DHT-তে নেই"),
-        "Online — direct P2P, no server" => Some("অনলাইন — সরাসরি P2P, সার্ভার নেই"),
+        "No peer with that ID on the Nostr relays" => Some("ওই ID-র পিয়ার Nostr রিলেতে নেই"),
+        "Online — direct P2P, no Aether server" => Some("অনলাইন — সরাসরি P2P, Aether সার্ভার নেই"),
         "Online — direct P2P via opt-in relay" => Some("অনলাইন — opt-in relay দিয়ে সরাসরি P2P"),
         "Offline — P2P bind failed, messages will queue" => {
             Some("অফলাইন — P2P bind ব্যর্থ, মেসেজ queue-তে থাকবে")
@@ -3087,9 +3087,9 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         "Custom relay failed — running without a relay; check the URL" => {
             Some("Custom relay ব্যর্থ — relay ছাড়াই চলছে; URL যাচাই করুন")
         }
-        "DHT: off" => Some("DHT: বন্ধ"),
-        "DHT: starting" => Some("DHT: শুরু হচ্ছে"),
-        "DHT: working" => Some("DHT: চলছে"),
+        "Relays: off" => Some("রিলে: বন্ধ"),
+        "Relays: starting" => Some("রিলে: শুরু হচ্ছে"),
+        "Relays: working" => Some("রিলে: চলছে"),
         "No safety number — peer did not share a fingerprint" => {
             Some("সেফটি নম্বর নেই — পিয়ার fingerprint শেয়ার করেনি")
         }
@@ -3227,9 +3227,9 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
         "Couldn't reach the caller to answer — they may have gone offline. Ask them to call again." => {
             Some("উত্তর দিতে কলকারীর কাছে পৌঁছানো যায়নি — তিনি অফলাইন হতে পারেন। আবার কল করতে বলুন।")
         }
-        "Could not find this peer — they may be offline, or their DHT record has not propagated yet. Ask them to come online or re-add them with a fresh invite." => {
+        "Could not find this peer — they may be offline, or their relay record has not propagated yet. Ask them to come online or re-add them with a fresh invite." => {
             Some(
-                "এই পিয়ারকে পাওয়া যায়নি — তিনি অফলাইন হতে পারেন, অথবা DHT record এখনো ছড়ায়নি। অনলাইন আসতে বলুন বা নতুন invite দিয়ে আবার যোগ করুন।",
+                "এই পিয়ারকে পাওয়া যায়নি — তিনি অফলাইন হতে পারেন, অথবা relay record এখনো ছড়ায়নি। অনলাইন আসতে বলুন বা নতুন invite দিয়ে আবার যোগ করুন।",
             )
         }
         "No address for this peer yet — ask them to come online or re-add them with a fresh invite." => {
@@ -3305,12 +3305,29 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
     let mut out = message.to_string();
     for (en, bn) in [
         (
-            " (relay off while DHT discovery is on)",
-            " (DHT আবিষ্কার চালু থাকায় relay বন্ধ)",
+            " (opt-in relay off while Nostr relay discovery is on)",
+            " (Nostr রিলে আবিষ্কার চালু থাকায় opt-in relay বন্ধ)",
         ),
-        ("DHT: working", "DHT: চলছে"),
-        ("DHT: starting", "DHT: শুরু হচ্ছে"),
-        ("DHT: off", "DHT: বন্ধ"),
+        ("Relays: working", "রিলে: চলছে"),
+        (
+            "Relay discovery is off — worldwide lookup by endpoint id is unavailable; use an invite/QR code instead",
+            "রিলে আবিষ্কার বন্ধ — এন্ডপয়েন্ট আইডি দিয়ে বিশ্বব্যাপী খোঁজা যাবে না; ইনভাইট/QR কোড ব্যবহার করুন",
+        ),
+        (
+            "Relay discovery is starting — no relay lookup has been attempted yet",
+            "রিলে আবিষ্কার শুরু হচ্ছে — এখনো কোনো রিলে lookup হয়নি",
+        ),
+        ("Relay discovery is working", "রিলে আবিষ্কার চলছে"),
+        (
+            "Relay discovery unavailable — ",
+            "রিলে আবিষ্কার পাওয়া যাচ্ছে না — ",
+        ),
+        (
+            "No relay lookups or publishes yet.",
+            "এখনো কোনো রিলে lookup বা publish হয়নি।",
+        ),
+        ("Relays: starting", "রিলে: শুরু হচ্ছে"),
+        ("Relays: off", "রিলে: বন্ধ"),
         (
             " — check Wi-Fi, or add peers with an invite instead.",
             " — Wi-Fi যাচাই করুন, অথবা invite দিয়ে পিয়ার যোগ করুন।",
@@ -3339,8 +3356,8 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
     }
     for (en_prefix, bn_prefix, en_suffix, bn_suffix) in [
         (
-            "Online — direct P2P, no server · ",
-            "অনলাইন — সরাসরি P2P, সার্ভার নেই · ",
+            "Online — direct P2P, no Aether server · ",
+            "অনলাইন — সরাসরি P2P, Aether সার্ভার নেই · ",
             "",
             "",
         ),
@@ -3350,7 +3367,7 @@ fn localise_ui_text_bn(message: &str, bn: bool) -> String {
             "",
             "",
         ),
-        ("DHT unavailable — ", "DHT পাওয়া যাচ্ছে না — ", "", ""),
+        ("Relays unavailable — ", "রিলে পাওয়া যাচ্ছে না — ", "", ""),
         ("Found peer ", "পিয়ার পাওয়া গেছে ", "…", "…"),
         ("Opened ", "খোলা হয়েছে ", "", ""),
         (
@@ -3758,8 +3775,8 @@ fn default_use_stun() -> bool {
 /// predate DHT-by-default, until they dismiss it. It states the
 /// public-record trade-off in plain language and names the way
 /// out (turn DHT off in Settings).
-pub const DHT_NOTICE_TEXT_BN: &str = "DHT আবিষ্কার এখন ডিফল্টভাবে চালু: এই ডিভাইস তার সরাসরি IP ঠিকানা ও পুশ wake এন্ডপয়েন্ট BitTorrent mainline DHT-তে পাবলিক স্বাক্ষরিত রেকর্ডে প্রকাশ করে, প্রায় প্রতি ১৫ মিনিটে হালনাগাদ হয়, যাতে আপনার এন্ডপয়েন্ট আইডি জানা যে কেউ আপনাকে খুঁজে পায় — আর আপনিও সার্ভার ছাড়াই সারা বিশ্বে অন্যদের খুঁজে পান। DHT মোডে অ্যাপ চালুর সময় পাবলিক STUN সার্ভারকে (Google ও Cloudflare) এই ডিভাইসের পাবলিক ঠিকানাও জিজ্ঞেস করে; তারা শুধু ওই ঠিকানাই জানে। বার্তা বা কলের বিষয়বস্তু কখনো DHT-তে সংরক্ষিত হয় না। শুধু ইনভাইট দিয়ে খুঁজে পাওয়া যায় এমন রাখতে নিচে DHT বন্ধ করুন।"; // slice8
-pub const DHT_NOTICE_TEXT: &str = "DHT discovery is now on by default: this device publishes its direct IP addresses and its push wake endpoint in a public signed record on the BitTorrent mainline DHT, refreshed about every 15 minutes, so anyone who knows your endpoint ID can find you — and you can find others worldwide with no server. In DHT mode the app also asks public STUN servers (Google and Cloudflare) for this device's public address at launch; they learn that address and nothing else. No message or call content is ever stored on the DHT. Turn DHT off below if you would rather stay findable only by invite.";
+pub const DHT_NOTICE_TEXT_BN: &str = "Nostr রিলে আবিষ্কার এখন ডিফল্টভাবে চালু: এই ডিভাইস তার সরাসরি IP ঠিকানা ও পুশ wake এন্ডপয়েন্ট স্বাক্ষরিত রেকর্ডে পাবলিক Nostr রিলেতে প্রকাশ করে, প্রায় প্রতি ১৫ মিনিটে হালনাগাদ হয়, যাতে আপনার এন্ডপয়েন্ট আইডি জানা যে কেউ আপনাকে খুঁজে পায় — আর আপনিও সারা বিশ্বে অন্যদের খুঁজে পান। এই রিলেগুলো স্বতন্ত্র পরিচালকদের চালানো পাবলিক ফেডারেটেড সার্ভার; কোনো Aether সার্ভার নেই। রিলে সিল করা/স্বাক্ষরিত ইভেন্ট জমা রাখে এবং আপনার IP, সময়, টপিক-হ্যাশ ও আকার দেখে; বার্তা বা কলের প্লেইনটেক্সট পড়তে বা রেকর্ড জাল করতে পারে না। সিল করা বার্তা ডিপোজিট দাবি বা মেয়াদ শেষ না হওয়া পর্যন্ত রিলেতে থাকে। রিলে আবিষ্কার চালু থাকলে অ্যাপ চালুর সময় পাবলিক STUN সার্ভারকে (Google ও Cloudflare) এই ডিভাইসের পাবলিক ঠিকানাও জিজ্ঞেস করে; তারা শুধু ওই ঠিকানাই জানে। নিজের রিলে তালিকা দিলে তা ডিফল্টগুলোর বদলে ব্যবহৃত হয়। শুধু ইনভাইট দিয়ে খুঁজে পাওয়া যায় এমন রাখতে নিচে রিলে আবিষ্কার বন্ধ করুন।"; // slice8
+pub const DHT_NOTICE_TEXT: &str = "Nostr relay discovery is now on by default: this device publishes its direct IP addresses and its push wake endpoint in a signed record on public Nostr relays, refreshed about every 15 minutes, so anyone who knows your endpoint ID can find you — and you can find others worldwide. Those relays are public federated servers run by independent operators; there is no Aether server. A relay stores sealed/signed events and sees your IP, timing, topic hash and size; it cannot read message or call plaintext or forge a record. Sealed message deposits stay on the relays until claimed or expired. With relay discovery on, the app also asks public STUN servers (Google and Cloudflare) for this device's public address at launch; they learn that address and nothing else. A custom relay list replaces the defaults. Turn relay discovery off below if you would rather stay findable only by invite.";
 
 impl Default for ExtraSettings {
     fn default() -> Self {
@@ -12696,7 +12713,12 @@ fn refresh_node_pill(app: &AppWindow, state: &AppState) {
     let (node_state, label) = if dht_ready {
         (
             "ready",
-            tr(state, "Connected · Public DHT", "সংযুক্ত · পাবলিক DHT").to_string(),
+            tr(
+                state,
+                "Connected · Public Nostr relays",
+                "সংযুক্ত · পাবলিক Nostr রিলে",
+            )
+            .to_string(),
         )
     } else if dht_starting {
         (
@@ -19771,15 +19793,15 @@ fn init_logging() {
     let _ = tracing::subscriber::set_global_default(subscriber);
 }
 
-/// Short DHT status for the status line (`"DHT: working"`,
-/// `"DHT: starting"`, `"DHT unavailable — <reason>"`). The full
+/// Short DHT status for the status line (`"Relays: working"`,
+/// `"Relays: starting"`, `"DHT unavailable — <reason>"`). The full
 /// message lives in `AppState::dht_status` for the Settings page.
 fn dht_status_short(status: &DhtStatus) -> String {
     match status {
-        DhtStatus::Disabled => "DHT: off".to_string(),
-        DhtStatus::NotStarted => "DHT: starting".to_string(),
-        DhtStatus::Ready => "DHT: working".to_string(),
-        DhtStatus::Unavailable { reason } => format!("DHT unavailable — {reason}"),
+        DhtStatus::Disabled => "Relays: off".to_string(),
+        DhtStatus::NotStarted => "Relays: starting".to_string(),
+        DhtStatus::Ready => "Relays: working".to_string(),
+        DhtStatus::Unavailable { reason } => format!("Relays unavailable — {reason}"),
     }
 }
 
@@ -19890,14 +19912,17 @@ pub fn network_endpoint_inventory(
                 .iter()
                 .map(ToString::to_string)
                 .chain([
-                    "DHT peers discovered through the DHT at runtime".to_string(),
+                    "records stored only on the Nostr relays above (no Aether server)".to_string(),
                     "direct addresses published by looked-up peers".to_string(),
                     // Bind-time STUN reflexive probe in DHT mode
                     // (external-handoffs audit: this was missing
                     // from the inventory and denied in UI copy).
-                    "stun.l.google.com:19302 (STUN reflexive probe, DHT mode)".to_string(),
-                    "stun.cloudflare.com:3478 (STUN reflexive probe, DHT mode)".to_string(),
-                    "stun1.l.google.com:19302 (STUN reflexive probe, DHT mode)".to_string(),
+                    "stun.l.google.com:19302 (STUN reflexive probe, relay discovery mode)"
+                        .to_string(),
+                    "stun.cloudflare.com:3478 (STUN reflexive probe, relay discovery mode)"
+                        .to_string(),
+                    "stun1.l.google.com:19302 (STUN reflexive probe, relay discovery mode)"
+                        .to_string(),
                     "default public STUN servers for calls (srflx NAT discovery)".to_string(),
                     "api.github.com (automatic update check at launch)".to_string(),
                     "installed UnifiedPush distributor, if any (wake pings)".to_string(),
@@ -20286,13 +20311,13 @@ fn bind_node_cached_inner(
                 // (local-only) and the status line must say so.
                 let dht_note = dht_status_short(&node.dht_status());
                 let relay_note = if settings.use_n0_relay {
-                    " (relay off while DHT discovery is on)"
+                    " (opt-in relay off while Nostr relay discovery is on)"
                 } else {
                     ""
                 };
                 (
                     Some(node),
-                    format!("Online — direct P2P, no server · {dht_note}{relay_note}"),
+                    format!("Online — direct P2P, no Aether server · {dht_note}{relay_note}"),
                 )
             }
             Err(e) => {
@@ -20381,7 +20406,10 @@ fn bind_node_cached_inner(
             )
             .await
         }) {
-            Ok(node) => (Some(node), "Online — direct P2P, no server".to_string()),
+            Ok(node) => (
+                Some(node),
+                "Online — direct P2P, no Aether server".to_string(),
+            ),
             Err(e) => {
                 warn!("P2P node failed to bind ({e}); running offline");
                 (
@@ -35089,7 +35117,7 @@ fn wire_telegram_search(app: &AppWindow, state: &Arc<AppState>) {
         let Some(dht) = state_clone.dht.lock().ok().and_then(|guard| guard.clone()) else {
             if let Some(app) = weak.upgrade() {
                 app.set_peer_search_status(SharedString::from(localise_ui(
-                    "DHT discovery is off — turn it on in Settings first",
+                    "Nostr relay discovery is off — turn it on in Settings first",
                 )));
                 app.set_peer_search_result(SharedString::from(""));
                 app.set_peer_search_invite(SharedString::from(""));
@@ -35100,7 +35128,7 @@ fn wire_telegram_search(app: &AppWindow, state: &Arc<AppState>) {
             return;
         };
         if let Some(app) = weak.upgrade() {
-            app.set_peer_search_status(SharedString::from(localise_ui("Searching the DHT…")));
+            app.set_peer_search_status(SharedString::from(localise_ui("Searching the Nostr relays…")));
             app.set_peer_lookup_state(SharedString::from(
                 navigation_app::lookup_state(true, true, false, false, true).code(),
             )); // slice11
@@ -40685,7 +40713,7 @@ fn start_call_with_kind(
         }
         let message = match blocker {
             Check::Route if state.dht_enabled() => {
-                "Could not find this peer — they may be offline, or their DHT record has not propagated yet. Ask them to come online or re-add them with a fresh invite."
+                "Could not find this peer — they may be offline, or their relay record has not propagated yet. Ask them to come online or re-add them with a fresh invite."
                     .to_string()
             }
             Check::Route => {
@@ -42448,7 +42476,7 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                         refresh_push_ui(&app, &state_clone);
                         set_success_status(
                             &app,
-                            "Settings saved. Relay and DHT changes apply after a restart.",
+                            "Settings saved. Relay changes apply after a restart.",
                         );
                         let warning = relay_warning_for(relay_url.as_str(), use_relay, false);
                         app.set_relay_warning(SharedString::from(warning.unwrap_or_default()));
@@ -42669,12 +42697,12 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                         let invalid =
                             aether_p2p::stun::invalid_stun_entries(&parse_host_port_list(&value));
                         let en = format!(
-                            "Invalid bootstrap entr{} ignored: {} (use host:port)",
+                            "Invalid relay entr{} ignored: {} (use wss:// URL)",
                             if invalid.len() == 1 { "y" } else { "ies" },
                             invalid.join(", ")
                         );
                         let bn = format!(
-                            "অবৈধ bootstrap এন্ট্রি উপেক্ষা করা হয়েছে: {} (host:port ব্যবহার করুন)",
+                            "অবৈধ relay এন্ট্রি উপেক্ষা করা হয়েছে: {} (wss:// URL ব্যবহার করুন)",
                             invalid.join(", ")
                         );
                         app.set_status_text(SharedString::from(
@@ -42710,7 +42738,7 @@ fn wire_settings(app: &AppWindow, state: &Arc<AppState>) {
                     set_success_status(
                         &app,
                         if restart_needed {
-                            "Saved. Custom bootstrap applies after a restart."
+                            "Saved. Custom relays apply after a restart."
                         } else {
                             "Saved and applied now."
                         },
@@ -46807,7 +46835,7 @@ mod tests {
         );
         let extra = ExtraSettings::default();
         assert!(extra.use_stun, "STUN must be on by default");
-        assert!(extra.use_dht, "DHT discovery must be on by default");
+        assert!(extra.use_dht, "Nostr relay discovery must be on by default");
         assert_eq!(
             extra.relay_url.len(),
             0,
@@ -46846,20 +46874,20 @@ mod tests {
         let inventory = network_endpoint_inventory("", "");
         let default_row = inventory_row(&inventory, "default");
         assert_eq!(
-            default_row[..9],
+            default_row[..8],
             DHT_BOOTSTRAP_NODES.map(ToString::to_string),
-            "the default inventory must name exactly the nine DHT bootstrap routers first"
+            "the default inventory must name exactly the eight default Nostr relays first"
         );
         assert_eq!(
             default_row.len(),
-            17,
-            "the default inventory is the nine bootstrap routers plus the runtime/STUN/update/push entries, got {default_row:?}"
+            16,
+            "the default inventory is the eight default Nostr relays plus the runtime/STUN/update/push entries, got {default_row:?}"
         );
         assert!(
             default_row
                 .iter()
                 .any(|endpoint| endpoint.contains("stun.l.google.com")),
-            "the default inventory must disclose the DHT-mode STUN probe, got {default_row:?}"
+            "the default inventory must disclose the relay-discovery-mode STUN probe, got {default_row:?}"
         );
         assert!(
             !default_row
@@ -46875,8 +46903,10 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(
-            !inventory.iter().any(|(name, _)| *name == "opt-in DHT"),
-            "DHT is default-on now, so there is no separate opt-in DHT row"
+            !inventory
+                .iter()
+                .any(|(name, _)| *name == "opt-in Nostr relays"),
+            "Nostr relay discovery is default-on now, so there is no separate opt-in row"
         );
         assert!(
             !inventory
@@ -46937,8 +46967,8 @@ mod tests {
         let node = node.expect("default bind must succeed");
         assert_eq!(node.mode(), &aether_p2p::NodeMode::WithDht);
         assert!(
-            status.contains("DHT"),
-            "default status must mention DHT, got {status:?}"
+            status.contains("Relays:"),
+            "default status must mention relays, got {status:?}"
         );
         assert!(
             status.contains("no server"),
@@ -46960,7 +46990,7 @@ mod tests {
             .dht_diagnostics()
             .expect("a WithDht node has diagnostics");
         assert!(!diagnostics.has_activity());
-        assert_eq!(diagnostics.summary(), "No DHT lookups or publishes yet.");
+        assert_eq!(diagnostics.summary(), "No relay lookups or publishes yet.");
         runtime.block_on(async {
             node.shutdown().await.unwrap();
         });
@@ -47000,8 +47030,8 @@ mod tests {
         let node = node.expect("DHT bind must succeed");
         assert_eq!(node.mode(), &aether_p2p::NodeMode::WithDht);
         assert!(
-            status.contains("DHT"),
-            "DHT status line must mention DHT, got {status:?}"
+            status.contains("Relays:"),
+            "relay status line must mention relays, got {status:?}"
         );
         match node.dht_status() {
             DhtStatus::Ready | DhtStatus::NotStarted => {}
@@ -48374,14 +48404,14 @@ mod tests {
         let error = start_call(&state, "Nobody").unwrap_err();
         assert_eq!(
             error,
-            "Could not find this peer — they may be offline, or their DHT record has not propagated yet. Ask them to come online or re-add them with a fresh invite."
+            "Could not find this peer — they may be offline, or their relay record has not propagated yet. Ask them to come online or re-add them with a fresh invite."
         );
         let call = state.call.lock().unwrap().clone().unwrap();
         assert_eq!(call.state, CallState::Failed);
         // Audio calls gate the same way.
         let error = start_audio_call(&state, "Nobody").unwrap_err();
         assert!(
-            error.contains("DHT record has not propagated yet"),
+            error.contains("relay record has not propagated yet"),
             "{error}"
         );
         // With DHT off, the same unknown peer fails with the
@@ -52577,8 +52607,8 @@ mod localise_ui_tests {
         assert_eq!(bn("Owner"), "মালিক");
         assert_eq!(bn("is typing…"), "লিখছেন…");
         assert_eq!(
-            bn("Online — direct P2P, no server · DHT: working"),
-            "অনলাইন — সরাসরি P2P, সার্ভার নেই · DHT: চলছে"
+            bn("Online — direct P2P, no Aether server · Relays: working"),
+            "অনলাইন — সরাসরি P2P, Aether সার্ভার নেই · রিলে: চলছে"
         );
         // Unknown / user content passes through untouched.
         assert_eq!(bn("Alice"), "Alice");
