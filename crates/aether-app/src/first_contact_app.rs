@@ -373,6 +373,8 @@ pub(crate) struct FirstContactState {
     identity_publish_empty: AtomicU64,
     identity_publish_last_stored_at: AtomicU64,
     identity_publish_gated: AtomicU64,
+    identity_publish_readback_verified: AtomicU64,
+    identity_publish_readback_failed: AtomicU64,
     /// Verified invite bundles handed in by invite parsing
     /// (see [`note_verified_invite_bundle`]): deposit
     /// creation seals to one directly, skipping the DHT
@@ -619,7 +621,7 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
     let archive_finished = fc.archive_last_poll_finished_millis.load(Ordering::SeqCst);
     let drop = fc.inbox_last_drop_millis.load(Ordering::SeqCst);
     format!(
-        "inbox_poll age_ms={} outcome={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={} wake_code={} wake_age_ms={} sender_create={} sender_deferred={} sender_identity_found={} sender_identity_not_found={} sender_identity_invalid={} sender_identity_timeout={} sender_identity_error={} sender_publish_started={} sender_publish_age_ms={} sender_publish_healthy={} sender_publish_degraded={} sender_publish_empty={} sender_publish_slots={} sender_publish_stored_at_sum={} sender_publish_errors={} sender_publish_readback_verified={} tick={} round_starts={} round_coalesced={} stale_takeovers={} no_dht_rounds={} round_running={} phase={} phase_age_ms={} stale_phase={} lane_starts={} lane_running={} identity_publish_attempts={} identity_publish_healthy={} identity_publish_degraded={} identity_publish_empty={} identity_publish_last_stored_at={} identity_publish_gated={}",
+        "inbox_poll age_ms={} outcome={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={} wake_code={} wake_age_ms={} sender_create={} sender_deferred={} sender_identity_found={} sender_identity_not_found={} sender_identity_invalid={} sender_identity_timeout={} sender_identity_error={} sender_publish_started={} sender_publish_age_ms={} sender_publish_healthy={} sender_publish_degraded={} sender_publish_empty={} sender_publish_slots={} sender_publish_stored_at_sum={} sender_publish_errors={} sender_publish_readback_verified={} tick={} round_starts={} round_coalesced={} stale_takeovers={} no_dht_rounds={} round_running={} phase={} phase_age_ms={} stale_phase={} lane_starts={} lane_running={} identity_publish_attempts={} identity_publish_healthy={} identity_publish_degraded={} identity_publish_empty={} identity_publish_last_stored_at={} identity_publish_gated={} identity_publish_readback_verified={} identity_publish_readback_failed={}",
         ledger_age_millis(finished, now),
         poll_outcome_name(fc.inbox_last_outcome.load(Ordering::SeqCst)),
         fc.inbox_last_found.load(Ordering::SeqCst),
@@ -681,6 +683,8 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
         fc.identity_publish_empty.load(Ordering::SeqCst),
         fc.identity_publish_last_stored_at.load(Ordering::SeqCst),
         fc.identity_publish_gated.load(Ordering::SeqCst),
+        fc.identity_publish_readback_verified.load(Ordering::SeqCst),
+        fc.identity_publish_readback_failed.load(Ordering::SeqCst),
     )
 }
 
@@ -3112,6 +3116,7 @@ async fn round_with(
 /// the last transport error, if any. Same payload / record
 /// kind as the single-slot publish old peers fetch.
 async fn publish_identity_record_slots(
+    fc: &FirstContactState,
     dht: &dyn aether_p2p::DhtRecordStore,
     identity: &aether_crypto::identity::Identity,
     bundle: &PrekeyBundle,
@@ -3159,13 +3164,74 @@ async fn publish_identity_record_slots(
     let results = [slot0, slot1, slot2];
     let mut best_stored_at = 0u32;
     let mut last_error = None;
-    for result in results {
+    let mut slot_stored_at = [0u32; 3];
+    for (index, result) in results.into_iter().enumerate() {
         match result {
-            Ok(receipt) => best_stored_at = best_stored_at.max(receipt.stored_at),
+            Ok(receipt) => {
+                slot_stored_at[index] = receipt.stored_at;
+                best_stored_at = best_stored_at.max(receipt.stored_at);
+            }
             Err(e) => last_error = Some(e.to_string()),
         }
     }
-    (best_stored_at, last_error)
+    if best_stored_at == 0 {
+        return (0, last_error);
+    }
+    // Read-back verify, mirroring deposit publish: relay
+    // OKs alone never proved a peer can fetch the record
+    // (squat, relay-visibility failure, or an addressing
+    // split would all read healthy and earn the 30 min
+    // refresh while peers got `identity_not_found`).
+    // Only a copy fetched back verbatim counts toward
+    // healthy; unverified receipts cap into the degraded
+    // band and earn the 90 s retry.
+    let probe_now = publish_stamp(now, now_millis());
+    let probe_slot = |slot: u8| {
+        tokio::time::timeout(
+            DEPOSIT_READBACK_TIMEOUT,
+            fetch_chunked(
+                dht,
+                &fingerprint,
+                FirstContactRecordKind::Identity,
+                slot,
+                epoch,
+                probe_now,
+                DEPOSIT_READBACK_TIMEOUT,
+            ),
+        )
+    };
+    let (probe0, probe1, probe2) = tokio::join!(
+        probe_slot(IDENTITY_RECORD_SLOTS[0]),
+        probe_slot(IDENTITY_RECORD_SLOTS[1]),
+        probe_slot(IDENTITY_RECORD_SLOTS[2])
+    );
+    let mut verified_stored_at = 0u32;
+    for (index, probe) in [probe0, probe1, probe2].into_iter().enumerate() {
+        if slot_stored_at[index] == 0 {
+            continue;
+        }
+        let verified = matches!(
+            &probe,
+            Ok(Ok(fetch)) if deposit_readback_verified(fetch, &payload)
+        );
+        if verified {
+            fc.identity_publish_readback_verified
+                .fetch_add(1, Ordering::SeqCst);
+            verified_stored_at =
+                deposit_verified_stored_at(verified_stored_at, slot_stored_at[index], true);
+        } else {
+            fc.identity_publish_readback_failed
+                .fetch_add(1, Ordering::SeqCst);
+            warn!(
+                "IDENTITY_READBACK_FAILED slot={} stored_at={}",
+                IDENTITY_RECORD_SLOTS[index], slot_stored_at[index]
+            );
+        }
+    }
+    (
+        deposit_effective_stored_at(best_stored_at, verified_stored_at),
+        last_error,
+    )
 }
 
 /// Outcome of one identity-record fetch, threaded from the
@@ -3408,7 +3474,7 @@ async fn maybe_publish_identity_record(
     fc.identity_publish_attempted_prekey_id
         .store(prekey_id, Ordering::SeqCst);
     let (best_stored_at, publish_error) =
-        publish_identity_record_slots(dht, &identity, &bundle, &state.local_peer_id, now).await;
+        publish_identity_record_slots(fc, dht, &identity, &bundle, &state.local_peer_id, now).await;
     match (best_stored_at, publish_error) {
         (stored_at, _) if stored_at > 0 => {
             fc.identity_publish_last_stored_at
