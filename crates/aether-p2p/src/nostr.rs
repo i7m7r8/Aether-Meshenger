@@ -85,6 +85,9 @@ pub const HEALTHY_RELAY_OKS: u32 = 4;
 /// sequential per relay, and `join_all` waited for the
 /// slowest of 8 even after enough OKs had arrived).
 const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
+/// Extra wait for pending relays after an empty EOSE
+/// quorum before absence is claimed (degraded copies).
+const ABSENCE_GRACE: Duration = Duration::from_secs(2);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Writer ping cadence; reader treats 3 missed pongs
 /// (`READ_IDLE_TIMEOUT`) as a dead/half-open connection.
@@ -837,7 +840,23 @@ impl NostrPool {
         };
         let needed = quorum(self.relays.len());
         let mut resolved = 0usize;
-        while let Ok(Some(result)) = tokio::time::timeout_at(deadline, attempts.next()).await {
+        // Degraded-copy grace: a record stored on fewer
+        // relays than `HEALTHY_RELAY_OKS` (weak publish)
+        // can sit only on relays that answer EOSE last.
+        // Breaking the instant an empty EOSE quorum lands
+        // claims absence while the copy is still in
+        // flight from a pending relay (device
+        // `identity_not_found` with a degraded identity
+        // publish). Once quorum is reached with no events,
+        // give pending relays a short grace inside the
+        // caller's deadline before claiming absence.
+        let mut absence_grace_deadline: Option<tokio::time::Instant> = None;
+        loop {
+            let wait_until = absence_grace_deadline.map_or(deadline, |grace| grace.min(deadline));
+            let Ok(Some(result)) = tokio::time::timeout_at(wait_until, attempts.next()).await
+            else {
+                break;
+            };
             resolved += 1;
             if let Some((events, eose)) = result {
                 outcome.events.extend(events);
@@ -846,9 +865,16 @@ impl NostrPool {
                 }
             }
             let still_pending = self.relays.len() - resolved;
-            if outcome.eose_count >= needed
-                || (!outcome.events.is_empty() && outcome.eose_count + still_pending < needed)
-            {
+            if !outcome.events.is_empty() && outcome.eose_count >= needed {
+                break;
+            }
+            if outcome.eose_count >= needed && still_pending == 0 {
+                break;
+            }
+            if outcome.eose_count >= needed && absence_grace_deadline.is_none() {
+                absence_grace_deadline = Some(tokio::time::Instant::now() + ABSENCE_GRACE);
+            }
+            if !outcome.events.is_empty() && outcome.eose_count + still_pending < needed {
                 break;
             }
         }

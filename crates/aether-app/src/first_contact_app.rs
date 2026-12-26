@@ -205,6 +205,9 @@ pub(crate) struct FirstContactState {
     deposit_lane_generation: AtomicU64,
     deposit_lane_heartbeat_millis: AtomicU64,
     deposit_lane_no_dht_millis: AtomicU64,
+    /// Cooldown after lane re-runs exhaust with urgent
+    /// work still pending (flag kept, not discarded).
+    deposit_lane_cooldown_millis: AtomicU64,
     deposit_lane_starts: AtomicU64,
     /// Single ownership token for `drive_pending_deposits`:
     /// lane and round deposits phase never drive at once.
@@ -358,6 +361,18 @@ pub(crate) struct FirstContactState {
     sender_publish_errors: AtomicU64,
     sender_publish_readback_verified: AtomicU64,
     sender_publish_last_finished_millis: AtomicU64,
+    /// Own identity-record publish ledger: attempts that
+    /// reached the relay publish, outcome split, last
+    /// weakest-chunk `stored_at`, and gate refusals
+    /// (hidden / no endpoint / not due / backoff). A
+    /// peer's `sender_identity_not_found` is only
+    /// diagnosable if this side proves it published.
+    identity_publish_attempts: AtomicU64,
+    identity_publish_healthy: AtomicU64,
+    identity_publish_degraded: AtomicU64,
+    identity_publish_empty: AtomicU64,
+    identity_publish_last_stored_at: AtomicU64,
+    identity_publish_gated: AtomicU64,
     /// Verified invite bundles handed in by invite parsing
     /// (see [`note_verified_invite_bundle`]): deposit
     /// creation seals to one directly, skipping the DHT
@@ -604,7 +619,7 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
     let archive_finished = fc.archive_last_poll_finished_millis.load(Ordering::SeqCst);
     let drop = fc.inbox_last_drop_millis.load(Ordering::SeqCst);
     format!(
-        "inbox_poll age_ms={} outcome={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={} wake_code={} wake_age_ms={} sender_create={} sender_deferred={} sender_identity_found={} sender_identity_not_found={} sender_identity_invalid={} sender_identity_timeout={} sender_identity_error={} sender_publish_started={} sender_publish_age_ms={} sender_publish_healthy={} sender_publish_degraded={} sender_publish_empty={} sender_publish_slots={} sender_publish_stored_at_sum={} sender_publish_errors={} sender_publish_readback_verified={} tick={} round_starts={} round_coalesced={} stale_takeovers={} no_dht_rounds={} round_running={} phase={} phase_age_ms={} stale_phase={} lane_starts={} lane_running={}",
+        "inbox_poll age_ms={} outcome={} found={} not_found={} invalid={} timed_out={} archive_age_ms={} archive_outcome={} archive_found={} archive_not_found={} archive_invalid={} archive_timed_out={} drop_code={} drop_age_ms={} ingested_total={} surfaced_total={} skip_processed={} skip_shield={} skip_backoff={} skip_cap={} admit_discard_code={} drop_counts={} wake_code={} wake_age_ms={} sender_create={} sender_deferred={} sender_identity_found={} sender_identity_not_found={} sender_identity_invalid={} sender_identity_timeout={} sender_identity_error={} sender_publish_started={} sender_publish_age_ms={} sender_publish_healthy={} sender_publish_degraded={} sender_publish_empty={} sender_publish_slots={} sender_publish_stored_at_sum={} sender_publish_errors={} sender_publish_readback_verified={} tick={} round_starts={} round_coalesced={} stale_takeovers={} no_dht_rounds={} round_running={} phase={} phase_age_ms={} stale_phase={} lane_starts={} lane_running={} identity_publish_attempts={} identity_publish_healthy={} identity_publish_degraded={} identity_publish_empty={} identity_publish_last_stored_at={} identity_publish_gated={}",
         ledger_age_millis(finished, now),
         poll_outcome_name(fc.inbox_last_outcome.load(Ordering::SeqCst)),
         fc.inbox_last_found.load(Ordering::SeqCst),
@@ -660,6 +675,12 @@ pub(crate) fn inbox_poll_ledger_line() -> String {
         round_phase_name(fc.round_stale_phase_code.load(Ordering::SeqCst)),
         fc.deposit_lane_starts.load(Ordering::SeqCst),
         u64::from(fc.deposit_lane_running.load(Ordering::SeqCst)),
+        fc.identity_publish_attempts.load(Ordering::SeqCst),
+        fc.identity_publish_healthy.load(Ordering::SeqCst),
+        fc.identity_publish_degraded.load(Ordering::SeqCst),
+        fc.identity_publish_empty.load(Ordering::SeqCst),
+        fc.identity_publish_last_stored_at.load(Ordering::SeqCst),
+        fc.identity_publish_gated.load(Ordering::SeqCst),
     )
 }
 
@@ -2265,6 +2286,10 @@ fn start_deposit_lane(state: &Arc<AppState>) {
     if no_dht != 0 && now.saturating_sub(no_dht) < 15_000 {
         return;
     }
+    let cooldown = fc.deposit_lane_cooldown_millis.load(Ordering::SeqCst);
+    if cooldown != 0 && now.saturating_sub(cooldown) < 30_000 {
+        return;
+    }
     // Read the running lane's heartbeat before claiming:
     // stamping it here first would make a wedged lane
     // look forever fresh and block stale takeover.
@@ -2311,8 +2336,14 @@ async fn run_deposit_lane_task(state: Arc<AppState>, generation: u64) {
         }
         reruns = reruns.saturating_add(1);
         if reruns > 3 {
-            let _ = take_deposit_urgent(fc);
-            warn!("deposit lane re-runs exhausted; cadence round owns retry");
+            // Keep the urgent flag: discarding it stranded
+            // a peer whose identity record was not found
+            // yet until the cadence round happened to
+            // drive deposits again. Cooldown stops the
+            // tick restarting the lane in a hot loop.
+            fc.deposit_lane_cooldown_millis
+                .store(now_millis(), Ordering::SeqCst);
+            warn!("deposit lane re-runs exhausted; urgent kept, lane cooldown");
             break;
         }
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -3076,8 +3107,7 @@ async fn round_with(
     }
 }
 
-/// Publish our identity record to slot 0, then copies to
-/// slots 1 and 2 until one slot stores healthy. Returns
+/// Publish our identity record to slots 0-2 in parallel. Returns
 /// the best weakest-chunk `stored_at` across slots plus
 /// the last transport error, if any. Same payload / record
 /// kind as the single-slot publish old peers fetch.
@@ -3096,25 +3126,41 @@ async fn publish_identity_record_slots(
         .saturating_add(IDENTITY_RECORD_TTL_MILLIS)
         .min(bundle.signed_prekey.expires_at_millis);
     let stamp = publish_stamp(now, now_millis());
-    let mut best_stored_at = 0u32;
-    let mut last_error = None;
-    for slot in IDENTITY_RECORD_SLOTS {
-        if store_healthy(best_stored_at) {
-            break;
-        }
-        match publish_chunked(
+    // Slots in parallel, not sequentially: each slot's
+    // chunked publish can spend the full relay publish
+    // deadline (plus in-place retries) when few relays
+    // answer OK, so the serial 0 -> 1 -> 2 walk blew the
+    // 60 s identity phase budget and the phase timeout
+    // cancelled the publish before any copy was proven
+    // stored (device 2026-12-26: phase `identity_record`
+    // age 52 s, peer fetch `identity_not_found`). Three
+    // concurrent copies also land on different relay
+    // subsets, which is the point of the copies.
+    let fingerprint = identity.fingerprint();
+    let epoch = first_contact_epoch(stamp);
+    let publish_slot = |slot: u8| {
+        publish_chunked(
             dht,
-            &identity.fingerprint(),
+            &fingerprint,
             FirstContactRecordKind::Identity,
             slot,
-            first_contact_epoch(stamp),
+            epoch,
             &payload,
             now,
             expires_millis,
             stamp,
         )
-        .await
-        {
+    };
+    let (slot0, slot1, slot2) = tokio::join!(
+        publish_slot(IDENTITY_RECORD_SLOTS[0]),
+        publish_slot(IDENTITY_RECORD_SLOTS[1]),
+        publish_slot(IDENTITY_RECORD_SLOTS[2])
+    );
+    let results = [slot0, slot1, slot2];
+    let mut best_stored_at = 0u32;
+    let mut last_error = None;
+    for result in results {
+        match result {
             Ok(receipt) => best_stored_at = best_stored_at.max(receipt.stored_at),
             Err(e) => last_error = Some(e.to_string()),
         }
@@ -3271,12 +3317,14 @@ async fn maybe_publish_identity_record(
         aether_p2p::DhtValueClass::IdentityRecord,
         aether_p2p::PublishKind::Refresh,
     ) {
+        fc.identity_publish_gated.fetch_add(1, Ordering::SeqCst);
         return;
     }
     // Node bind failed/timed out: local_peer_id is the
     // fingerprint fallback, not an endpoint. Publishing it
     // would poison the identity slot with a non-endpoint.
     if state.local_peer_id == state.fingerprint {
+        fc.identity_publish_gated.fetch_add(1, Ordering::SeqCst);
         return;
     }
     let now = now_millis();
@@ -3301,6 +3349,7 @@ async fn maybe_publish_identity_record(
         // the full 30 min refresh.
         || (degraded_retry_after != 0 && now >= degraded_retry_after);
     if !due {
+        fc.identity_publish_gated.fetch_add(1, Ordering::SeqCst);
         return;
     }
     // urgent-rx: failure backoff (prekey rotation bypasses).
@@ -3319,12 +3368,14 @@ async fn maybe_publish_identity_record(
             .load(Ordering::SeqCst),
         now,
     ) {
+        fc.identity_publish_gated.fetch_add(1, Ordering::SeqCst);
         return;
     }
     let identity = match state.identity.identity() {
         Ok(identity) => identity,
         Err(e) => {
             warn!("first-contact identity record skipped, identity unavailable: {e}");
+            fc.identity_publish_gated.fetch_add(1, Ordering::SeqCst);
             return;
         }
     };
@@ -3336,6 +3387,7 @@ async fn maybe_publish_identity_record(
     });
     let Some(Ok(bundle)) = bundle else {
         warn!("first-contact identity record skipped, no prekey bundle");
+        fc.identity_publish_gated.fetch_add(1, Ordering::SeqCst);
         return;
     };
     // slice1 (V4 P0-2): live recheck immediately before
@@ -3345,8 +3397,10 @@ async fn maybe_publish_identity_record(
         aether_p2p::DhtValueClass::IdentityRecord,
         aether_p2p::PublishKind::Refresh,
     ) {
+        fc.identity_publish_gated.fetch_add(1, Ordering::SeqCst);
         return;
     }
+    fc.identity_publish_attempts.fetch_add(1, Ordering::SeqCst);
     fc.identity_publish_last_attempt_millis
         .store(now, Ordering::SeqCst); // urgent-rx
     // urgent-rx-falsify-fix P1-4: this prekey id has now had
@@ -3357,6 +3411,13 @@ async fn maybe_publish_identity_record(
         publish_identity_record_slots(dht, &identity, &bundle, &state.local_peer_id, now).await;
     match (best_stored_at, publish_error) {
         (stored_at, _) if stored_at > 0 => {
+            fc.identity_publish_last_stored_at
+                .store(u64::from(stored_at), Ordering::SeqCst);
+            if identity_publish_degraded(stored_at) {
+                fc.identity_publish_degraded.fetch_add(1, Ordering::SeqCst);
+            } else {
+                fc.identity_publish_healthy.fetch_add(1, Ordering::SeqCst);
+            }
             fc.identity_publish_failures.store(0, Ordering::SeqCst); // urgent-rx
             fc.identity_publish_attempted_prekey_id
                 .store(0, Ordering::SeqCst); // urgent-rx-falsify-fix P1-4
@@ -3384,10 +3445,16 @@ async fn maybe_publish_identity_record(
             }
         }
         (0, None) => {
+            fc.identity_publish_empty.fetch_add(1, Ordering::SeqCst);
+            fc.identity_publish_last_stored_at
+                .store(0, Ordering::SeqCst);
             fc.identity_publish_failures.fetch_add(1, Ordering::SeqCst); // urgent-rx
             warn!("first-contact identity record stored nowhere in slots 0-2; backoff retry");
         }
         (0, Some(e)) => {
+            fc.identity_publish_empty.fetch_add(1, Ordering::SeqCst);
+            fc.identity_publish_last_stored_at
+                .store(0, Ordering::SeqCst);
             fc.identity_publish_failures.fetch_add(1, Ordering::SeqCst); // urgent-rx
             warn!("first-contact identity record publish failed: {e}; backoff retry");
         }
