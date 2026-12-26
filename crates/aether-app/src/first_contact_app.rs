@@ -264,7 +264,7 @@ pub(crate) struct FirstContactState {
     /// the first routine poll that surfaces fresh requests.
     routine_poll_completed: AtomicBool,
     /// Degraded identity publish (weakest chunk stored on
-    /// fewer than 5 nodes): retry at this millis instead of
+    /// fewer than 4 nodes): retry at this millis instead of
     /// waiting out the full 30 min refresh — a 1-node copy
     /// can vanish with one node's churn and the peer's
     /// identity fetch then finds nothing. 0 = not degraded.
@@ -819,7 +819,7 @@ fn publish_attempt_due(
 
 /// Healthy store threshold, shared by identity records
 /// and deposits: the weakest chunk stored on at least
-/// this many nodes. Below it (1..5) the publish is
+/// this many nodes. Below it (1..4) the publish is
 /// degraded — one node's churn can erase the only copy —
 /// so it retries in 90 s, is never reported as a full
 /// success (`DEPOSIT_WAITING_RESPONSE` / confirmed-store
@@ -1391,7 +1391,7 @@ struct PendingDeposit {
     /// to the 30-minute recreation window.
     #[serde(default)]
     carries_accept: bool,
-    /// Degraded store (weakest chunk on 1..5 nodes after
+    /// Degraded store (weakest chunk on 1..4 nodes after
     /// every slot copy): republish at this millis (90 s
     /// retry), never the keeper cadence a healthy store
     /// earns. 0 = not degraded.
@@ -3119,7 +3119,7 @@ async fn maybe_publish_identity_record(
             now,
             prekey_id != fc.last_published_prekey_id.load(Ordering::SeqCst),
         )
-        // Degraded (weakest chunk on <5 nodes) publish:
+        // Degraded (weakest chunk on <4 nodes) publish:
         // due again at the short retry stamp, not after
         // the full 30 min refresh.
         || (degraded_retry_after != 0 && now >= degraded_retry_after);
@@ -5624,7 +5624,7 @@ fn respond_keeper_retired(
 /// KEEPS it as keeper: no ack ever proves the initiator
 /// completed — retiring on first store stranded the
 /// initiator while the source Initiate was already
-/// consumed. A degraded store (1..5 nodes) is not a full
+/// consumed. A degraded store (1..4 nodes) is not a full
 /// success: it stamps the 90 s retry and does not confirm.
 /// Stored-nowhere keeps it with failure accounting for
 /// fast retry. Returns healthy-confirmed.
@@ -8009,9 +8009,9 @@ mod tests {
     fn sender_publish_diagnostics_aggregate_only_counts_and_receipts() {
         let fc = FirstContactState::new();
         let healthy = DepositPublishOutcome {
-            best_stored_at: 5,
+            best_stored_at: 4,
             slots_tried: 3,
-            verified_stored_at: 5,
+            verified_stored_at: 4,
             readback_probes: 1,
             last_error: None,
             errors: 0,
@@ -8030,7 +8030,7 @@ mod tests {
         assert_eq!(fc.sender_publish_degraded.load(Ordering::SeqCst), 0);
         assert_eq!(fc.sender_publish_empty.load(Ordering::SeqCst), 1);
         assert_eq!(fc.sender_publish_slots.load(Ordering::SeqCst), 7);
-        assert_eq!(fc.sender_publish_stored_at_sum.load(Ordering::SeqCst), 5);
+        assert_eq!(fc.sender_publish_stored_at_sum.load(Ordering::SeqCst), 4);
         assert_eq!(fc.sender_publish_errors.load(Ordering::SeqCst), 4);
         assert_eq!(
             fc.sender_publish_readback_verified.load(Ordering::SeqCst),
@@ -8672,21 +8672,21 @@ mod tests {
     }
 
     #[test]
-    fn identity_publish_degraded_below_five_nodes() {
+    fn identity_publish_degraded_below_four_nodes() {
         assert!(!identity_publish_degraded(0));
         assert!(identity_publish_degraded(1));
-        assert!(identity_publish_degraded(4));
-        assert!(!identity_publish_degraded(5));
+        assert!(identity_publish_degraded(3));
+        assert!(!identity_publish_degraded(4));
         assert!(!identity_publish_degraded(20));
         assert_eq!(IDENTITY_PUBLISH_DEGRADED_RETRY_MILLIS, 90_000);
         // Shared deposit/identity threshold + identity slots.
         assert_eq!(HEALTHY_STORED_AT, 4);
         assert_eq!(DEGRADED_RETRY_MILLIS, 90_000);
-        assert!(!store_healthy(4));
-        assert!(store_healthy(5));
-        assert!(store_degraded(4));
+        assert!(!store_healthy(3));
+        assert!(store_healthy(4));
+        assert!(store_degraded(3));
         assert!(!store_degraded(0));
-        assert!(!store_degraded(5));
+        assert!(!store_degraded(4));
         assert_eq!(IDENTITY_RECORD_SLOTS, [0, 1, 2]);
     }
 
@@ -8723,15 +8723,15 @@ mod tests {
             "copy spray capped at the kind's half"
         );
         assert!(
-            deposit_copy_should_continue(4, 1, false, 1),
+            deposit_copy_should_continue(3, 1, false, 1),
             "unverified degraded copy earns one next slot"
         );
         assert!(
-            !deposit_copy_should_continue(4, 2, false, 2),
+            !deposit_copy_should_continue(3, 2, false, 2),
             "probe budget spent: no further spray"
         );
+        assert!(!deposit_copy_should_continue(3, 1, true, 1));
         assert!(!deposit_copy_should_continue(4, 1, true, 1));
-        assert!(!deposit_copy_should_continue(5, 1, true, 1));
         assert!(deposit_copy_should_continue(20, 1, false, 1));
         assert!(!deposit_copy_should_continue(20, 2, false, 2));
         // Read-back verdict: exact payload only.
@@ -8769,7 +8769,7 @@ mod tests {
         ));
         // Unverified healthy receipt caps to degraded;
         // verified keeps it; nowhere stays nowhere.
-        assert_eq!(deposit_effective_stored_at(20, 0), 4);
+        assert_eq!(deposit_effective_stored_at(20, 0), 3);
         assert_eq!(deposit_effective_stored_at(20, 20), 20);
         assert_eq!(deposit_effective_stored_at(3, 0), 3);
         assert_eq!(deposit_effective_stored_at(0, 0), 0);
@@ -8779,8 +8779,8 @@ mod tests {
         let verified = deposit_verified_stored_at(verified, 1, true);
         assert_eq!(verified, 1);
         assert_eq!(deposit_effective_stored_at(20, verified), 1);
-        assert!(!store_healthy(deposit_effective_stored_at(20, 4)));
-        assert!(store_healthy(deposit_effective_stored_at(20, 5)));
+        assert!(!store_healthy(deposit_effective_stored_at(20, 3)));
+        assert!(store_healthy(deposit_effective_stored_at(20, 4)));
     }
 
     #[test]
@@ -8805,15 +8805,15 @@ mod tests {
             carries_accept: false,
             degraded_retry_after_millis: 0,
         };
-        // Degraded: 90 s retry stamp, no published advance.
-        apply_deposit_publish_outcome(&mut entry, 4, 100_000);
+        // Degraded (3 nodes): 90 s retry stamp, no published advance.
+        apply_deposit_publish_outcome(&mut entry, 3, 100_000);
         assert_eq!(entry.last_published_millis, 0);
         assert_eq!(entry.publish_failures, 0);
         assert_eq!(entry.degraded_retry_after_millis, 190_000);
         assert!(!deposit_republish_due(0, 100_000, 0, 190_000, 189_999));
         assert!(deposit_republish_due(0, 100_000, 0, 190_000, 190_000));
-        // Healthy: keeper cadence, degraded stamp cleared.
-        apply_deposit_publish_outcome(&mut entry, 5, 200_000);
+        // Healthy (4 nodes): keeper cadence, degraded stamp cleared.
+        apply_deposit_publish_outcome(&mut entry, 4, 200_000);
         assert_eq!(entry.last_published_millis, 200_000);
         assert_eq!(entry.degraded_retry_after_millis, 0);
         // Stored nowhere: failure counted, stamp cleared.
@@ -9407,14 +9407,14 @@ mod tests {
         assert!(!pending[0].confirmed_stored);
         assert!(!pending_respond_due(&pending[0], 1_000 + 29_999));
         assert!(pending_respond_due(&pending[0], 1_000 + 30_000));
-        // Weakest chunk stored at exactly 1 node: degraded,
+        // Weakest chunk stored at exactly 3 nodes: degraded,
         // NOT confirmed — 90 s retry, keeper retained.
         stamp_respond_attempt(&mut pending, "peer", "00", 31_000);
         assert!(!apply_respond_publish_outcome(
             &mut pending,
             "peer",
             "00",
-            1,
+            3,
             31_000
         ));
         assert_eq!(pending.len(), 1, "degraded store must keep the keeper");
@@ -9425,14 +9425,14 @@ mod tests {
         assert_eq!(pending[0].degraded_retry_after_millis, 121_000);
         assert!(!pending_respond_due(&pending[0], 120_999));
         assert!(pending_respond_due(&pending[0], 121_000));
-        // Healthy store (5 nodes): confirmed, retained as
+        // Healthy store (4 nodes): confirmed, retained as
         // keeper, degraded stamp cleared.
         stamp_respond_attempt(&mut pending, "peer", "00", 121_000);
         assert!(apply_respond_publish_outcome(
             &mut pending,
             "peer",
             "00",
-            5,
+            4,
             121_000
         ));
         assert_eq!(pending.len(), 1, "healthy store must keep the keeper");

@@ -6141,12 +6141,21 @@ mod tests {
         // rendezvous tick syncs listen-only at once and
         // wakes/parks the publish task: zero attempts.
         // Unhide wakes an immediate republish attempt.
+        // All-invalid bootstrap = no relays. Empty is
+        // NOT no-relays: sanitize_relays maps empty to
+        // the 8 default public relays, so the unhide
+        // half of this test used to publish to the real
+        // relays and only count the attempt after the
+        // round-trip (up to the 10s publish deadline) —
+        // past this test's 300ms wait on CI. With no
+        // relays the attempt is network-free.
         let discovery = aether_p2p::DhtDiscovery::with_secret_and_bootstrap(
             iroh::SecretKey::generate(),
-            &[],
+            &["not-a-relay".to_string()],
             false,
         )
-        .expect("empty-bootstrap discovery builds");
+        .expect("no-relay discovery builds");
+        assert!(discovery.bootstrap_nodes().is_empty());
         register_shared_discovery(discovery.clone());
         assert!(sync_shared_publish_gate(true));
         assert!(discovery.listen_only());
@@ -6162,6 +6171,12 @@ mod tests {
             discovery.diagnostics().publishes_attempted >= 1,
             "unhide must wake immediate republish"
         );
+        // Do not leak this test's handle/task into the
+        // process-global registry for parallel tests.
+        discovery.shutdown();
+        if let Ok(mut slot) = shared_discovery().lock() {
+            *slot = None;
+        }
     }
 
     #[test]

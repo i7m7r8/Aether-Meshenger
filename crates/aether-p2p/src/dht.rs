@@ -752,6 +752,12 @@ impl DhtDiscovery {
         self.inner.publish_gate.clone()
     }
 
+    fn may_publish_endpoint(&self) -> bool {
+        self.inner
+            .publish_gate
+            .may_publish(DhtValueClass::EndpointRecord, PublishKind::Refresh)
+    }
+
     fn set_status(&self, status: DhtStatus) {
         *lock(&self.inner.status) = status;
     }
@@ -793,9 +799,17 @@ impl DhtDiscovery {
         }
     }
 
+    /// Count an attempt when it starts, not when the
+    /// relay round-trip ends: a publish to unreachable
+    /// relays runs to `PUBLISH_TIMEOUT` (10s), and
+    /// diagnostics (and the unhide-wake test) must see
+    /// the attempt while it is in flight, not 10s later.
+    fn record_publish_attempt(&self) {
+        lock(&self.inner.diagnostics).publishes_attempted += 1;
+    }
+
     fn record_publish(&self, result: &std::result::Result<u32, String>) {
         let mut diagnostics = lock(&self.inner.diagnostics);
-        diagnostics.publishes_attempted += 1;
         match result {
             Ok(nodes) if *nodes > 0 => {
                 diagnostics.publishes_succeeded += 1;
@@ -1033,11 +1047,7 @@ async fn publish_task_loop(this: DhtDiscovery) {
             *lock(&this.inner.pending_publish) = None;
             continue;
         }
-        if !this
-            .inner
-            .publish_gate
-            .may_publish(DhtValueClass::EndpointRecord, PublishKind::Refresh)
-        {
+        if !this.may_publish_endpoint() {
             // Listen-only: retain pending, publish on unhide.
             tokio::select! {
                 () = this.inner.publish_notify.notified() => continue,
@@ -1053,6 +1063,14 @@ async fn publish_task_loop(this: DhtDiscovery) {
             *lock(&this.inner.pending_publish) = None;
             continue;
         }
+        // Re-check the gate after the debounce: a flip to
+        // hidden landing inside the debounce window must
+        // park this publish, not leak one last record.
+        // Pending data is retained for the unhide wake.
+        if !this.may_publish_endpoint() {
+            continue;
+        }
+        this.record_publish_attempt();
         let result = this.attempt_publish(&data).await;
         let stored = result.clone().unwrap_or(0);
         let healthy = stored >= MIN_HEALTHY_PUBLISH_NODES;
@@ -1142,8 +1160,16 @@ mod tests {
 
     #[tokio::test]
     async fn born_hidden_discovery_never_attempts_publish() {
-        let discovery = DhtDiscovery::with_secret_and_bootstrap(SecretKey::generate(), &[], true)
-            .expect("discovery builds");
+        // All-invalid bootstrap = no relays. Empty would
+        // mean the default public relays (sanitize_relays),
+        // which a unit test must never publish to.
+        let discovery = DhtDiscovery::with_secret_and_bootstrap(
+            SecretKey::generate(),
+            &["not-a-relay".to_string()],
+            true,
+        )
+        .expect("discovery builds");
+        assert!(discovery.bootstrap_nodes().is_empty());
         assert!(discovery.listen_only());
         assert!(discovery.diagnostics().listen_only);
         let data =
@@ -1153,6 +1179,78 @@ mod tests {
         discovery.publish(&data);
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(discovery.diagnostics().publishes_attempted, 0);
+        discovery.shutdown();
+    }
+
+    #[tokio::test]
+    async fn flip_hidden_before_first_tick_then_unhide_wakes_publish() {
+        // Born visible, flipped hidden before any publish:
+        // zero attempts while hidden; unhide wakes the
+        // parked task and the retained data is attempted
+        // at once. No relays (all-invalid bootstrap), so
+        // the attempt completes without network and the
+        // count cannot depend on relay reachability or
+        // the 10s publish deadline.
+        let discovery = DhtDiscovery::with_secret_and_bootstrap(
+            SecretKey::generate(),
+            &["not-a-relay".to_string()],
+            false,
+        )
+        .expect("discovery builds");
+        assert!(discovery.bootstrap_nodes().is_empty());
+        discovery.set_listen_only(true);
+        let data =
+            EndpointData::from_iter(crate::endpoints::transport_addrs(&["103.234.202.15:42420"
+                .parse()
+                .unwrap()]));
+        discovery.publish(&data);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(discovery.diagnostics().publishes_attempted, 0);
+        discovery.set_listen_only(false);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            discovery.diagnostics().publishes_attempted >= 1,
+            "unhide must wake immediate republish"
+        );
+        discovery.shutdown();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn flip_hidden_during_debounce_parks_publish() {
+        // Paused clock: the task enters its 50ms debounce,
+        // the flip lands inside that window, and the
+        // post-debounce gate re-check must park the
+        // publish instead of leaking one record.
+        let discovery = DhtDiscovery::with_secret_and_bootstrap(
+            SecretKey::generate(),
+            &["not-a-relay".to_string()],
+            false,
+        )
+        .expect("discovery builds");
+        let data =
+            EndpointData::from_iter(crate::endpoints::transport_addrs(&["103.234.202.15:42420"
+                .parse()
+                .unwrap()]));
+        discovery.publish(&data);
+        // Let the task run up to the debounce sleep, but
+        // not past it.
+        tokio::time::advance(Duration::from_millis(10)).await;
+        discovery.set_listen_only(true);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            discovery.diagnostics().publishes_attempted,
+            0,
+            "hide during debounce must park the publish"
+        );
+        discovery.set_listen_only(false);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            discovery.diagnostics().publishes_attempted >= 1,
+            "unhide must publish the retained data"
+        );
+        discovery.shutdown();
     }
 
     #[test]

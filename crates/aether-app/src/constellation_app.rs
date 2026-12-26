@@ -162,19 +162,17 @@ fn relay_label(url: &str) -> &str {
         .trim_end_matches('/')
 }
 
-/// Repaint relay health and online contacts from the live
-/// relay pool. Synchronous and cheap (counter snapshot);
-/// warming the connections runs only on open
-/// ([`refresh_routing`]).
-pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
-    let bn = is_bn(state);
-    let now = now_secs();
-    let mut items: Vec<ConstellationNodeItem> = Vec::new();
-
-    // Relays: the configured public Nostr relays with their
-    // measured health from the shared pool. No pool (relay
-    // discovery off) means no relay rows at all — never a
-    // static default list dressed up as live state.
+/// Relay rows + summary: the configured public Nostr relays
+/// with their measured health from the shared pool. No pool
+/// (relay discovery off) means no relay rows at all — never a
+/// static default list dressed up as live state.
+fn refresh_relays(
+    app: &AppWindow,
+    state: &AppState,
+    bn: bool,
+    now: u64,
+    items: &mut Vec<ConstellationNodeItem>,
+) {
     let health = rendezvous_app::dht_client(state).map(|client| client.pool().health());
     match &health {
         Some(relays) if !relays.is_empty() => {
@@ -224,9 +222,17 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
             }));
         }
     }
+}
 
-    // Inner ring: accepted contacts with a live presence
-    // heartbeat (online, or away). No heartbeat = not plotted.
+/// Contact rows + summary: accepted contacts with a live
+/// presence heartbeat (online, or away), on the inner ring.
+/// No heartbeat = not plotted.
+fn refresh_contacts(
+    app: &AppWindow,
+    state: &AppState,
+    bn: bool,
+    items: &mut Vec<ConstellationNodeItem>,
+) {
     let contacts = state.store.list_contacts().unwrap_or_default();
     let mut online: Vec<(String, String, bool)> = Vec::new();
     for contact in &contacts {
@@ -277,7 +283,18 @@ pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
     } else {
         format!("Contacts online: {online_count}")
     }));
+}
 
+/// Repaint relay health and online contacts from the live
+/// relay pool. Synchronous and cheap (counter snapshot);
+/// warming the connections runs only on open
+/// ([`refresh_routing`]).
+pub(crate) fn refresh(app: &AppWindow, state: &AppState) {
+    let bn = is_bn(state);
+    let now = now_secs();
+    let mut items: Vec<ConstellationNodeItem> = Vec::new();
+    refresh_relays(app, state, bn, now, &mut items);
+    refresh_contacts(app, state, bn, &mut items);
     app.set_constellation_nodes(ModelRc::new(VecModel::from(items)));
 }
 
