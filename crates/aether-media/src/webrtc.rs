@@ -1740,13 +1740,13 @@ async fn inline_gathered_sdp(
             let stripped = strip_sdp_related_addresses(&desc.sdp, relay_only);
             let has_candidate = stripped.contains("a=candidate:");
             let nat_crossing = stripped.contains(" typ srflx") || stripped.contains(" typ relay");
-            if has_candidate {
-                best = stripped.clone();
-            }
-            if stripped.lines().any(|l| l.trim() == "a=end-of-candidates")
+            let done = stripped.lines().any(|l| l.trim() == "a=end-of-candidates")
                 || (nat_crossing && !relay_only)
-                || (relay_only && stripped.contains(" typ relay"))
-            {
+                || (relay_only && stripped.contains(" typ relay"));
+            if has_candidate {
+                best = stripped;
+            }
+            if done {
                 return best;
             }
             let cap_ms = if relay_only {

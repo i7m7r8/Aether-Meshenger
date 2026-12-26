@@ -40789,13 +40789,17 @@ fn start_call_with_kind(
     // address here means the lookup is exhausted, so the
     // route is the blocker, not the session an unreachable
     // peer necessarily also lacks.
-    let readiness = call_readiness(
+    // Busy was gated at entry; dial state is already stored
+    // above, so re-checking busy here would flag this very
+    // call as already-in-call and mask the real blocker.
+    let readiness = call_readiness_with_busy(
         state,
         &peer_id,
         kind,
         peer_addr.is_some(),
         peer_addr.is_none(),
         session_setup_attempted,
+        false,
     );
     diag_note_readiness(state, &readiness);
     info!(
