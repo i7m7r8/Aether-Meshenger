@@ -40,7 +40,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 /// rejected before its bytes are copied into a signable buffer,
 /// however genuine its signature. Mirrors
 /// `crate::rendezvous::MAX_RECORD_VALUE_BYTES`.
-const MAX_VALUE_BYTES: usize = 1000;
+const MAX_VALUE_BYTES: usize = 8192;
 
 /// Longest BEP 44 salt (spec cap). Mirrors
 /// `crate::rendezvous::MAX_RECORD_SALT_BYTES`.

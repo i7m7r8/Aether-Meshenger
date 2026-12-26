@@ -18,6 +18,8 @@
 # manifest-update 2026-12-23: remove crates/aether-plugin/src/registry.rs (floor 348) reason: owner ordered plugin drop 2026-12-23 wasmi compile cost; files deleted in f001a07
 # manifest-update 2026-12-23: remove crates/aether-plugin/src/runtime.rs (floor 491) reason: owner ordered plugin drop 2026-12-23 wasmi compile cost; files deleted in f001a07
 # manifest-update 2026-12-23: remove crates/aether-plugin/src/sdk.rs (floor 55) reason: owner ordered plugin drop 2026-12-23 wasmi compile cost; files deleted in f001a07
+# manifest-update 2026-12-26: lower crates/aether-p2p/src/dht.rs 1855->598 reason: owner 2026-12-26: public torrent DHT fully replaced by Nostr WSS relays; dht6 BEP32 deleted, endpoint discovery rewritten smaller over relay pool
+# manifest-update 2026-12-26: remove crates/aether-p2p/src/dht6.rs (floor 713) reason: owner 2026-12-26: public torrent DHT fully replaced by Nostr WSS relays; dht6 BEP32 deleted, endpoint discovery rewritten smaller over relay pool
 crates/aether-app/android/java/org/aether/AetherConnectionService.java	206
 crates/aether-app/android/java/org/aether/AetherFileProvider.java	99
 crates/aether-app/android/java/org/aether/BiometricUnlockActivity.java	70
@@ -46,6 +48,7 @@ crates/aether-app/android/java/org/aether/ScreenCaptureActivity.java	137
 crates/aether-app/android/java/org/aether/TalkBackBridgeView.java	492
 crates/aether-app/android/java/org/aether/VideoTranscoder.java	447
 crates/aether-app/android/java/org/aether/WakeService.java	166
+crates/aether-app/android/java/org/rustls/platformverifier/BuildConfig.java	4
 crates/aether-app/src/android.rs	3231
 crates/aether-app/src/app_lock.rs	275
 crates/aether-app/src/app_lock_app.rs	335
@@ -286,8 +289,7 @@ crates/aether-messaging/src/view_once.rs	173
 crates/aether-messaging/src/whiteboard.rs	3623
 crates/aether-p2p/src/connection_manager.rs	409
 crates/aether-p2p/src/connectivity_checks.rs	449
-crates/aether-p2p/src/dht.rs	1855
-crates/aether-p2p/src/dht6.rs	713
+crates/aether-p2p/src/dht.rs	598
 crates/aether-p2p/src/dht_store.rs	314
 crates/aether-p2p/src/dht_value_policy.rs	370
 crates/aether-p2p/src/discovery.rs	615
@@ -296,6 +298,7 @@ crates/aether-p2p/src/fragment.rs	295
 crates/aether-p2p/src/identity.rs	81
 crates/aether-p2p/src/lib.rs	75
 crates/aether-p2p/src/node.rs	2447
+crates/aether-p2p/src/nostr.rs	348
 crates/aether-p2p/src/port_mapping.rs	791
 crates/aether-p2p/src/presence_gate.rs	123
 crates/aether-p2p/src/protocol.rs	743

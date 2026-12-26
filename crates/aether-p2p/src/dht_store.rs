@@ -24,7 +24,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mainline::SigningKey;
+use ed25519_dalek::SigningKey;
 
 use crate::rendezvous::{
     DhtRecord, ImmutableLookup, MAX_RECORD_SALT_BYTES, MAX_RECORD_VALUE_BYTES, RecordLookup,

@@ -14,22 +14,22 @@
 //!   self-hosted relay can be used instead — see `Node::bind_with_relay`,
 //!   which builds a custom `RelayMap` from the user's relay URL.
 //! - **Discovery is online only.** `Discovery` is a trait: manual
-//!   peer exchange + a local known-peer cache + public-DHT lookup.
+//!   peer exchange + a local known-peer cache + public-relay lookup.
 //!   There is no LAN/`mDNS` discovery.
-//! - **Worldwide discovery is DHT, not a server.** `NodeMode::WithDht`
-//!   (see `dht`) publishes our direct addresses as a signed pkarr
-//!   record to the `BitTorrent` mainline DHT and resolves peers by
-//!   endpoint id from it — no relay, no n0 servers, no central
-//!   directory. The only well-known hosts are the nine public DHT
-//!   bootstrap routers (`dht::DHT_BOOTSTRAP_NODES`, joined through
-//!   a rotating health-ordered window), ordinary DHT peers used
-//!   solely to join the network. DHT discovery is
-//!   opt-in; the default `Local` mode publishes nothing anywhere.
+//! - **Worldwide discovery is Nostr relays, not an Aether
+//!   server.** `NodeMode::WithDht` (name retained) publishes
+//!   our direct addresses as a signed record to public
+//!   Nostr WSS relays and resolves peers by endpoint id
+//!   from them — no n0 servers, no central directory.
+//!   Relays are federated servers run by independent
+//!   operators; they see topic hashes/timing/sizes, never
+//!   plaintext, and cannot forge records. Discovery is
+//!   opt-in; the default `Local` mode publishes nothing.
 //! - **Peer relay for hard CGNAT.** `relay` lets a consenting
 //!   peer (opt-in, capped, revocable — never a server) forward
 //!   sealed datagrams between two peers that direct dial and
 //!   hole-punching cannot connect. Volunteers advertise a
-//!   capability segment in their signed DHT record; the relay
+//!   capability segment in their signed relay record; the relay
 //!   forwards ciphertext it cannot read. Fallback order is
 //!   direct, then hole-punch, then relay.
 //! - **Identity = public key.** `PeerId` is the iroh endpoint id hex.
@@ -38,16 +38,16 @@
 pub mod connection_manager;
 pub mod connectivity_checks;
 pub mod dht;
-pub mod dht6;
 pub mod dht_value_policy;
 pub mod discovery;
 pub mod endpoints;
 pub mod fragment;
 pub mod identity;
 pub mod node;
+pub mod nostr;
 pub mod port_mapping;
 // slice1: hidden-presence publish gate (listen-only mode).
-/// BEP 44 record-store seam + fake store (simulation gate).
+/// Relay record-store seam + fake store (simulation gate).
 pub mod dht_store;
 pub mod presence_gate;
 pub mod protocol;
@@ -86,12 +86,6 @@ pub use dht_value_policy::{
 };
 // slice1: hidden-presence gate exports.
 pub use dht_store::{DhtRecordStore, DhtStoreFuture, FakeDhtStats, FakeDhtStore, SharedDhtStore};
-pub use dht6::{
-    DHT6_SOCKET_PORT, Dht6Client, Dht6FindNode, Dht6Lookup, Dht6Node, KrpcResponse, MAX_DHT6_PEERS,
-    encode_compact_nodes, encode_compact_peer, filter_candidates6, is_dialable_peer6,
-    is_global_ipv6, krpc_is_error_reply, parse_compact_nodes, parse_compact_peer,
-    parse_krpc_response,
-};
 pub use discovery::{Discovery, KnownPeerCache, PeerInfo};
 pub use identity::{
     PeerId, fingerprint_of, safety_number_for, safety_number_for_invite,
@@ -99,6 +93,7 @@ pub use identity::{
 };
 pub use iroh::{EndpointAddr, EndpointId};
 pub use node::{DialIntent, DialStageRecord, Node, NodeMode, USER_INTENT_WINDOW}; // slice2
+pub use nostr::{DEFAULT_NOSTR_RELAYS, NostrPool, RelayHealthSnapshot};
 pub use port_mapping::{
     ExternalClass, IgdControl, ManagedMapping, MappingProtocol, MappingSlots, PortMapping,
     auxiliary_mapping_ports, classify_external, default_gateway_ipv4, lan_client_for, map_port,

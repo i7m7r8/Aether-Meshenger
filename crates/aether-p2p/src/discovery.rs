@@ -80,6 +80,24 @@ fn local_ipv4_addrs_uncached() -> Vec<Ipv4Addr> {
     }
 }
 
+/// Global IPv6 addresses of local interfaces (for relay
+/// announce candidates). Empty when none / unreadable.
+#[must_use]
+pub fn local_ipv6_addrs() -> Vec<std::net::Ipv6Addr> {
+    match if_addrs::get_if_addrs() {
+        Ok(interfaces) => interfaces
+            .into_iter()
+            .filter(|iface| !iface.is_loopback())
+            .filter_map(|iface| match iface.addr {
+                if_addrs::IfAddr::V6(v6) => Some(v6.ip),
+                if_addrs::IfAddr::V4(_) => None,
+            })
+            .filter(|ip| (ip.segments()[0] & 0xe000) == 0x2000)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Information about a known peer.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PeerInfo {
