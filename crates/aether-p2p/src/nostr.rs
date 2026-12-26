@@ -742,7 +742,11 @@ impl NostrPool {
         }
         drop(attempts);
         for conn in pending.lock().expect("pending mutex").drain(..) {
-            conn.oks.lock().expect("oks mutex").remove(&event.id);
+            // Only own (closed) waiters: a concurrent
+            // duplicate publish's waiter must survive.
+            if let Some(waiters) = conn.oks.lock().expect("oks mutex").get_mut(&event.id) {
+                waiters.retain(|w| !w.is_closed());
+            }
         }
         u32::try_from(ok_count).unwrap_or(u32::MAX)
     }

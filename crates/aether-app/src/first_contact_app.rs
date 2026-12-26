@@ -2232,7 +2232,11 @@ fn start_round(state: &Arc<AppState>, priority: RoundPriority) {
             // then fall through to the full urgent re-run.
             let mut deposit_still_urgent = false;
             for _ in 0..12 {
+                fc.round_heartbeat_millis
+                    .store(now_millis(), Ordering::SeqCst);
                 tokio::time::sleep(Duration::from_secs(3)).await;
+                fc.round_heartbeat_millis
+                    .store(now_millis(), Ordering::SeqCst);
                 if !deposit_retry_round(&state, fc).await {
                     deposit_still_urgent = true;
                     break;
