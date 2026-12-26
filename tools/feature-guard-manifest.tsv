@@ -20,6 +20,7 @@
 # manifest-update 2026-12-23: remove crates/aether-plugin/src/sdk.rs (floor 55) reason: owner ordered plugin drop 2026-12-23 wasmi compile cost; files deleted in f001a07
 # manifest-update 2026-12-26: lower crates/aether-p2p/src/dht.rs 1855->598 reason: owner 2026-12-26: public torrent DHT fully replaced by Nostr WSS relays; dht6 BEP32 deleted, endpoint discovery rewritten smaller over relay pool
 # manifest-update 2026-12-26: remove crates/aether-p2p/src/dht6.rs (floor 713) reason: owner 2026-12-26: public torrent DHT fully replaced by Nostr WSS relays; dht6 BEP32 deleted, endpoint discovery rewritten smaller over relay pool
+# manifest-update 2026-12-26: lower crates/aether-p2p/src/strict_verify.rs 155->26 reason: owner directive 2026-12-26: torrent DHT replaced by Nostr relays; dead BEP44/pkarr strict-verify helpers removed, live strict Ed25519 kept
 crates/aether-app/android/java/org/aether/AetherConnectionService.java	206
 crates/aether-app/android/java/org/aether/AetherFileProvider.java	99
 crates/aether-app/android/java/org/aether/BiometricUnlockActivity.java	70
@@ -307,7 +308,7 @@ crates/aether-p2p/src/relay_discovery.rs	350
 crates/aether-p2p/src/relay_router.rs	414
 crates/aether-p2p/src/rendezvous.rs	1458
 crates/aether-p2p/src/search.rs	211
-crates/aether-p2p/src/strict_verify.rs	155
+crates/aether-p2p/src/strict_verify.rs	26
 crates/aether-p2p/src/stun.rs	468
 crates/aether-p2p/src/swarm_maintainer.rs	229
 crates/aether-p2p/src/swarm_topology.rs	186

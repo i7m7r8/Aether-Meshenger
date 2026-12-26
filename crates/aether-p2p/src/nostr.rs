@@ -77,7 +77,7 @@ static CRYPTO_PROVIDER: Once = Once::new();
 
 fn install_crypto_provider() {
     CRYPTO_PROVIDER.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
 }
 
@@ -362,6 +362,14 @@ pub struct NostrPool {
     sub_counter: AtomicU64,
 }
 
+impl std::fmt::Debug for NostrPool {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NostrPool")
+            .field("relays", &self.relays)
+            .finish_non_exhaustive()
+    }
+}
+
 impl NostrPool {
     /// Pool over `relays` (sanitized; empty = defaults).
     #[must_use]
@@ -422,7 +430,8 @@ impl NostrPool {
         }
         let health = self.health_for(url);
         let uri: http::Uri = url.parse().ok()?;
-        let connect = tokio_websockets::ClientBuilder::from_uri(uri).connect();
+        let builder = tokio_websockets::ClientBuilder::from_uri(uri);
+        let connect = builder.connect();
         let (ws, _response) = match tokio::time::timeout(CONNECT_TIMEOUT, connect).await {
             Ok(Ok(pair)) => pair,
             _ => {

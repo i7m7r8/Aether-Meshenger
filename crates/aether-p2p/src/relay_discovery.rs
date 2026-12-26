@@ -669,7 +669,6 @@ mod tests {
         assert_ne!(RELAY_DISCOVERY_PORT, crate::endpoints::CANONICAL_PORT);
         assert_ne!(RELAY_DISCOVERY_PORT, crate::dht::DHT_SOCKET_PORT);
         assert_ne!(RELAY_DISCOVERY_PORT, crate::dht::RENDEZVOUS_SOCKET_PORT);
-        assert_ne!(RELAY_DISCOVERY_PORT, crate::dht6::DHT6_SOCKET_PORT);
         assert_eq!(RELAY_DISCOVERY_PORT, 42424);
     }
 

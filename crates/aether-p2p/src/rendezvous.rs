@@ -23,7 +23,6 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddrV4, SocketAddrV6};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -88,60 +87,6 @@ const MAX_RECORD_ITEMS_EXAMINED: usize = 256;
 /// `Instant + timeout` (a panic) and park a query forever.
 const MAX_LOOKUP_TIMEOUT: Duration = Duration::from_mins(2);
 
-/// Grace kept after the first usable answer (a dialable
-/// `get_peers` candidate, a selectable BEP 44 record) before
-/// a lookup returns early instead of waiting out the
-/// iterative query's dead-node tail. Long enough for the
-/// first response wave from the closest nodes (which is
-/// where a genuine announcer/record lives) to finish
-/// arriving, short enough to cut most of the tail.
-const LOOKUP_EARLY_EXIT_GRACE: Duration = Duration::from_millis(400);
-
-// dial-p0: early-exit floor. Arming the 400 ms grace on
-// the *first* dialable candidate let a stale/poisoned
-// first batch (previous-epoch announcement still stored
-// on a fast node, Sybil answer) cut the query before the
-// genuine announcer's batch arrived from the closest
-// nodes — the lookup returned only stale candidates,
-// cached them as a partial answer, and the dial burned
-// its budget on dead paths. An uncorroborated first
-// batch now keeps the query open at least this long
-// (one DHT request timeout: the first full response
-// wave); corroboration (a second contributing batch, or
-// the same candidate from two batches) arms the short
-// grace immediately, so the common genuine-first case
-// keeps its latency.
-const LOOKUP_EARLY_EXIT_FLOOR: Duration = Duration::from_millis(900);
-
-/// dial-p0: offset from query start at which an
-/// early-exit grace expires. Pure, for tests.
-fn early_exit_offset(first_candidate_elapsed: Duration, corroborated: bool) -> Duration {
-    let grace_end = first_candidate_elapsed + LOOKUP_EARLY_EXIT_GRACE;
-    if corroborated {
-        grace_end
-    } else {
-        grace_end.max(LOOKUP_EARLY_EXIT_FLOOR)
-    }
-}
-
-/// dial-p0: `lookup_peers_many` grace offset. Infohashes
-/// arrive freshest-first (current, next, previous epoch):
-/// a positive answer from a later (staler) epoch must not
-/// cut off the current epoch's query, so only the primary
-/// (index 0) positive — or any positive after the primary
-/// has resolved — arms the short grace; a stale-epoch
-/// positive alone keeps the floor. Pure, for tests.
-fn many_early_exit_offset(
-    first_positive_index: usize,
-    first_positive_elapsed: Duration,
-    primary_resolved: bool,
-) -> Duration {
-    early_exit_offset(
-        first_positive_elapsed,
-        first_positive_index == 0 || primary_resolved,
-    )
-}
-
 /// How long a `get_peers` answer with candidates is served
 /// from the in-memory lookup cache. Presence refresh, queue
 /// flush and call setup all resolve the same rotating
@@ -180,17 +125,6 @@ const LOOKUP_CACHE_NEGATIVE_TTL: Duration = Duration::from_secs(2);
 /// pruning on insert) bounds memory when many contacts /
 /// relay swarms are resolved.
 const LOOKUP_CACHE_MAX_ENTRIES: usize = 512;
-
-/// Longest announce/publish PUT honoured before it is reported
-/// as failed instead of hanging the caller. The `mainline`
-/// put query has no overall deadline of its own. 12 s is
-/// generous for an iterative put whose per-request timeout is
-/// 900 ms (a healthy put lands in ~1-2 s); the previous 60 s
-/// let one dead neighbourhood stall the sequential
-/// port/purpose announce chain — and every message/call
-/// waiting on our announcement being findable — for a full
-/// minute before the app's 5 s retry could even start.
-const MAX_PUT_TIMEOUT: Duration = Duration::from_secs(12);
 
 /// Clock skew tolerated on a record `seq`, which by contract
 /// here is Unix millis (see `publish_record`). The same 5 min
@@ -1454,12 +1388,6 @@ impl RendezvousDht {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    impl IfEmptyThen for String {
-        fn if_empty_then(self, fallback: String) -> String {
-            if self.is_empty() { fallback } else { self }
-        }
-    }
 
     #[test]
     fn record_envelope_round_trip_and_forgery_rejected() {

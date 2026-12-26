@@ -520,7 +520,7 @@ fn parse_endpoint_envelope(
     if let Some(user_data) = value
         .get("user_data")
         .and_then(|v| v.as_str())
-        .and_then(|s| iroh::endpoint_info::UserData::from_str(s).ok())
+        .and_then(|s| s.parse::<iroh::endpoint_info::UserData>().ok())
     {
         data.set_user_data(Some(user_data));
     }
