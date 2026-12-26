@@ -37,7 +37,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use futures::{SinkExt as _, StreamExt as _};
-use k256::schnorr::signature::{Signer as _, Verifier as _};
+// NIP-01 signatures are BIP-340 over the 32-byte event id
+// itself: sign/verify the id as a prehash. The plain
+// `Signer`/`Verifier` impls in k256 0.14 SHA-256 the input
+// first, so they produced events every relay rejected with
+// "invalid: bad signature" while our own read-back passed.
+use k256::schnorr::signature::hazmat::{PrehashSigner as _, PrehashVerifier as _};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
@@ -186,6 +191,11 @@ pub struct SignedEvent {
 /// Build and sign an event. `content` is base64 of the
 /// opaque envelope bytes; tags are the hashed topic and
 /// the NIP-40 expiration only.
+///
+/// # Panics
+///
+/// Only if BIP-340 prehash signing fails for every aux
+/// value, which is cryptographically unreachable.
 #[must_use]
 pub fn build_event(
     author_seed: &[u8; 32],
@@ -202,7 +212,9 @@ pub fn build_event(
     let serialized = serde_json::json!([0, pubkey, created_at, kind, tags, content]);
     let id_bytes = Sha256::digest(serialized.to_string().as_bytes());
     let id = hex_encode(&id_bytes);
-    let signature = key.sign(&id_bytes);
+    let signature = key
+        .sign_prehash(&id_bytes)
+        .expect("BIP-340 prehash signing cannot fail for a valid key");
     let json = serde_json::json!({
         "id": id,
         "pubkey": pubkey,
@@ -259,7 +271,7 @@ pub fn verify_event(event: &serde_json::Value, kind: u64, topic: &str) -> Option
     let sig_bytes: [u8; 64] = hex_decode(event.get("sig")?.as_str()?)?.try_into().ok()?;
     let verifying = k256::schnorr::VerifyingKey::from_bytes(&pubkey_bytes.into()).ok()?;
     let signature = k256::schnorr::Signature::from_bytes(&sig_bytes).ok()?;
-    verifying.verify(&id_bytes, &signature).ok()?;
+    verifying.verify_prehash(&id_bytes, &signature).ok()?;
     base64::engine::general_purpose::STANDARD
         .decode(content)
         .ok()
@@ -764,6 +776,7 @@ impl NostrPool {
     /// # Panics
     ///
     /// Panics if an internal pool mutex is poisoned.
+    #[expect(clippy::too_many_lines)] // one cohesive relay fan-out with absence grace
     pub async fn query(
         &self,
         kind: u64,
@@ -910,6 +923,29 @@ mod tests {
         let mut tampered = event.json.clone();
         tampered["content"] = serde_json::json!("AAAA");
         assert!(verify_event(&tampered, KIND_RECORD, &topic).is_none());
+    }
+
+    #[test]
+    fn signature_is_bip340_prehash_over_event_id() {
+        // BIP-340 official test vector 0: the signature is
+        // over the 32-byte message itself (here the event id
+        // role), never over a second hash of it.
+        let pubkey: [u8; 32] =
+            hex_decode("f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9")
+                .expect("vector pubkey hex")
+                .try_into()
+                .expect("vector pubkey length");
+        let sig: [u8; 64] = hex_decode(
+            "e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca8215\
+             25f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0",
+        )
+        .expect("vector sig hex")
+        .try_into()
+        .expect("vector sig length");
+        let verifying =
+            k256::schnorr::VerifyingKey::from_bytes((&pubkey).into()).expect("vector pubkey");
+        let signature = k256::schnorr::Signature::from_bytes(&sig).expect("vector sig");
+        assert!(verifying.verify_prehash(&[0u8; 32], &signature).is_ok());
     }
 
     #[test]
