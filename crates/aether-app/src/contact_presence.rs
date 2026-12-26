@@ -257,15 +257,19 @@ fn presence_repaint_due(previous: PresenceStatus, current: PresenceStatus) -> bo
 }
 
 fn save_presence(state: &AppState) {
-    if let Ok(tracker) = state.presence_tracker.lock() {
-        let _ = save_record(
-            &state.store,
-            &state.data_dir,
-            APP_STATE_PRESENCE_TRACKER,
-            LEGACY_PRESENCE_FILE,
-            &*tracker,
-        );
-    }
+    // Clone under the lock, then write: holding the tracker
+    // across the store write/fsync made every repaint that
+    // reads the tracker wait on disk I/O.
+    let Ok(tracker) = state.presence_tracker.lock().map(|tracker| tracker.clone()) else {
+        return;
+    };
+    let _ = save_record(
+        &state.store,
+        &state.data_dir,
+        APP_STATE_PRESENCE_TRACKER,
+        LEGACY_PRESENCE_FILE,
+        &tracker,
+    );
 }
 
 /// Presence privacy from settings (string form in
@@ -644,15 +648,16 @@ pub fn readiness_presence(
     peer_id: &str,
 ) -> crate::call_readiness_app::PeerPresence {
     use crate::call_readiness_app::PeerPresence;
+    // Resolve the contact-book/settings inputs before taking
+    // the tracker lock: the tracker is also taken by presence
+    // writers, and nesting those locks inverted the usual
+    // book-before-tracker order.
+    let privacy = presence_privacy(state);
+    let accepted = peer_is_accepted_contact(state, peer_id);
     let Ok(tracker) = state.presence_tracker.lock() else {
         return PeerPresence::Unknown;
     };
-    match tracker.status_with_privacy(
-        peer_id,
-        now_millis(),
-        presence_privacy(state),
-        peer_is_accepted_contact(state, peer_id),
-    ) {
+    match tracker.status_with_privacy(peer_id, now_millis(), privacy, accepted) {
         PresenceStatus::Online => PeerPresence::Online,
         PresenceStatus::Away => PeerPresence::Away,
         PresenceStatus::LastSeen(_) => PeerPresence::LastSeen,

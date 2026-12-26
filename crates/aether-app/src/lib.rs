@@ -13065,12 +13065,14 @@ pub(crate) fn refresh_chat_list_only(app: &AppWindow, state: &AppState) {
 
 #[expect(clippy::too_many_lines)] // UI refresh/transfer state machine; splitting hurts locality
 fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
+    ui_stall_mark("chat-list-enter");
     let search = app.get_search_text().to_string();
     let search_lower = search.to_lowercase();
     let folder_filter = app.get_folder_filter().to_string();
     let Ok(mut conversations) = state.store.list_conversations() else {
         return;
     };
+    ui_stall_mark("chat-list-store");
     // Conversations whose messages match the search text, via the
     // store's word index alone — this runs per keystroke, so it
     // must not decrypt every matching body just to read the
@@ -13106,6 +13108,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
         Vec::new()
     };
     let matching_conversations = search_filters_app::matching_conversation_ids(&matching_messages);
+    ui_stall_mark("chat-list-search");
     // Snippet rows: chat title/avatar from the conversation,
     // sender name, highlighted snippet, time. Built before
     // the folder/search retain below narrows `conversations`.
@@ -13163,6 +13166,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
     // fallback inside the core matcher).
     let folder_table =
         aether_messaging::folders::load_folder_table(&state.store).unwrap_or_default();
+    ui_stall_mark("chat-list-folders");
     conversations.retain(|conversation| {
         // Folder / smart-folder / archive filter (core rules:
         // archived only under Archived, smart folders by
@@ -13191,6 +13195,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
     // ANR slice A: resolve the own identity once — keying a
     // row used to reload the linked-device book per row.
     let own_identity = linked_devices_app::own_identity_id(state);
+    ui_stall_mark("chat-list-identity");
     let pinned_ids: std::collections::HashSet<String> = conversations
         .iter()
         .filter(|conversation| {
@@ -13210,6 +13215,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             .then_with(|| b.last_message_millis.cmp(&a.last_message_millis))
             .then_with(|| a.title.cmp(&b.title))
     });
+    ui_stall_mark("chat-list-sort");
     let mut items: Vec<ChatItem> = Vec::new();
     // slice11: draft previews, one book load per refresh.
     let draft_by_conversation: std::collections::HashMap<String, String> =
@@ -13219,8 +13225,10 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             .filter(|draft| !draft.body.trim().is_empty())
             .map(|draft| (draft.conversation_id.clone(), draft.body.clone()))
             .collect();
+    ui_stall_mark("chat-list-drafts");
     // Reminder labels for every live timer, one book load.
     let reminder_labels = unread_reminder_app::labels_snapshot(state);
+    ui_stall_mark("chat-list-reminders");
     // ANR slice A: every per-row fact below comes from a
     // once-per-refresh snapshot. The row loop used to call
     // conversation_muted + mute_label (each: mute-book load
@@ -13238,6 +13246,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             .filter_map(|conversation| Uuid::parse_str(&conversation.id).ok())
             .collect::<Vec<_>>(),
     );
+    ui_stall_mark("chat-list-mutes");
     let trust_labels = trust_gate_app::row_labels(
         state,
         &conversations
@@ -13253,6 +13262,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             .collect::<Vec<_>>(),
         bn,
     );
+    ui_stall_mark("chat-list-trust");
     let presence_badges = presence_badges_for(
         state,
         &conversations
@@ -13266,6 +13276,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             })
             .collect::<Vec<_>>(),
     );
+    ui_stall_mark("chat-list-presence");
     let verified_peers: std::collections::HashSet<String> = state
         .store
         .list_contacts()
@@ -13274,6 +13285,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
         .filter(|contact| contact.verified)
         .map(|contact| contact.peer_id.clone())
         .collect();
+    ui_stall_mark("chat-list-verified");
     let mut total_unread: i32 = 0;
     // Name-map entries collected during the row loop and
     // installed under the locks once, after it. Holding
@@ -13288,7 +13300,13 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
     let show_sections = !searching && folder_filter.is_empty();
     let mut seen_pinned = false;
     let mut seen_unpinned = false;
+    let mut row_count: usize = 0;
+    ui_stall_mark("chat-list-rows-start");
     for conversation in conversations {
+        if row_count % 16 == 0 {
+            ui_stall_mark("chat-list-row");
+        }
+        row_count += 1;
         // Only the newest message is shown; decrypting the whole
         // history per chat made every refresh O(total messages).
         let last = state
@@ -13413,6 +13431,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             }),
         });
     }
+    ui_stall_mark("chat-list-rows");
     // Install the name maps under one short lock hold (see
     // `name_entries` above). A plain full-list refresh
     // rebuilds them from scratch (first row wins); a
@@ -13439,6 +13458,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
             }
         }
     }
+    ui_stall_mark("chat-list-names");
     // Instant first paint next launch: snapshot the plain
     // (unsearched, unfiltered) list into the encrypted store.
     // Off the UI thread: the seed read + redb write/fsync
@@ -13446,12 +13466,14 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
     if !searching && folder_filter.is_empty() {
         startup_cache_app::persist_async(state.store.clone(), &items, total_unread);
     }
+    ui_stall_mark("chat-list-persist");
     install_model_change_only(&app.get_chats(), items, |model| app.set_chats(model));
     // First refresh landed: the empty state may now show.
     // Before this the model is empty only because startup
     // has not finished, and "No chats yet" was a lie.
     app.set_chats_loaded(true);
     app.set_total_unread(total_unread);
+    ui_stall_mark("chat-list-install");
     // slice4: throttled trust maintenance (credential
     // renewal, revocation publish/cache warm). ANR slice A:
     // the first tick of a launch always runs (throttle
@@ -13472,6 +13494,7 @@ fn refresh_chat_list(app: &AppWindow, state: &AppState, cascade: bool) {
         refresh_folders(app, state);
         refresh_contacts(app, state);
     }
+    ui_stall_mark("chat-list-done");
 }
 
 /// Unread badge text: exact up to 99, then "99+".

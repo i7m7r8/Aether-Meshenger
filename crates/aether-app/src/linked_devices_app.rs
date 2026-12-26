@@ -2349,7 +2349,7 @@ pub fn tick(state: &AppState) {
 
 /// Contact snapshot frames for catch-up / bundle.
 fn contact_snapshot_frames(state: &AppState) -> Vec<LinkedDeviceFrame> {
-    let peer_ids: Vec<String> = state.contact_book.lock().map_or_default(|book| {
+    let mut peer_ids: Vec<String> = state.contact_book.lock().map_or_default(|book| {
         let mut ids = book.accepted_peers();
         for entry in book
             .pending_incoming()
@@ -2360,17 +2360,20 @@ fn contact_snapshot_frames(state: &AppState) -> Vec<LinkedDeviceFrame> {
                 ids.push(entry.peer_id.clone());
             }
         }
-        // slice5: blocked/declined entries are
-        // known via the store contact rows.
-        if let Ok(contacts) = state.store.list_contacts() {
-            for contact in contacts {
-                if !ids.contains(&contact.peer_id) {
-                    ids.push(contact.peer_id.clone());
-                }
-            }
-        }
         ids
     });
+    // slice5: blocked/declined entries are known via the store
+    // contact rows. Read them after dropping the contact-book
+    // guard: holding the book across a store read inverted the
+    // contact-book -> store order and could deadlock against a
+    // writer that takes the contact book after its store work.
+    if let Ok(contacts) = state.store.list_contacts() {
+        for contact in contacts {
+            if !peer_ids.contains(&contact.peer_id) {
+                peer_ids.push(contact.peer_id.clone());
+            }
+        }
+    }
     let tombstones = load_tombstones(state);
     let frames: Vec<LinkedDeviceFrame> = peer_ids
         .iter()
