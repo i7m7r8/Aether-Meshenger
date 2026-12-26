@@ -200,7 +200,7 @@ pub(crate) struct FirstContactState {
     /// Independent urgent-deposit lane: add-contact must
     /// not queue behind a running routine round's
     /// identity/membership phases (device 2026-12-26:
-    /// sender_create=0, round_starts=1, coalesced=92).
+    /// `sender_create=0`, `round_starts=1`, coalesced=92).
     deposit_lane_running: AtomicBool,
     deposit_lane_generation: AtomicU64,
     deposit_lane_heartbeat_millis: AtomicU64,
@@ -1013,6 +1013,10 @@ fn round_start_decision(running: bool) -> RoundStart {
 enum RoundPriority {
     Routine,
     InboxFirst,
+    // Production urgent deposits run on the independent
+    // deposit lane; this ordering is exercised by the
+    // test-only `round_once` path and ordering contract.
+    #[expect(dead_code, reason = "test-only round_once ordering")]
     DepositUrgent,
 }
 
@@ -2364,8 +2368,8 @@ fn start_round(state: &Arc<AppState>, priority: RoundPriority) {
     runtime.spawn(run_round_task(state, priority, generation));
 }
 
-/// urgent-rx: panic guard — Drop resets round_running
-/// even if round() panics (generation-checked).
+/// urgent-rx: panic guard — Drop resets `round_running`
+/// even if `round()` panics (generation-checked).
 struct RoundGuard(u64);
 
 impl Drop for RoundGuard {
