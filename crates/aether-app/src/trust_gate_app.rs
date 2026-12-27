@@ -2459,19 +2459,29 @@ fn distribute_credentials_inner(state: &AppState) {
         return;
     }
     let mut targets = crate::linked_devices_app::own_other_device_ids(state);
-    if let Ok(book) = state.contact_book.lock() {
-        for peer_id in book.accepted_peers() {
-            // slice4: never distribute device facts to a
-            // blocked / identity-changed contact.
-            if peer_id != state.local_peer_id
-                && !targets.contains(&peer_id)
-                && matches!(
-                    level(state, &peer_id),
-                    TrustLevel::Tofu | TrustLevel::Verified
-                )
-            {
-                targets.push(peer_id);
-            }
+    // Snapshot the accepted peers and drop the contact-book
+    // lock before deriving levels: `level()` (and its
+    // snapshot loader) locks the same non-reentrant book, so
+    // calling it under this guard self-deadlocked the worker
+    // while holding the book — every chat-list refresh then
+    // blocked on the contact book in `row_labels`.
+    let accepted_peers: Vec<String> = state
+        .contact_book
+        .lock()
+        .map_or_default(|book| book.accepted_peers());
+    let candidates: Vec<String> = accepted_peers
+        .into_iter()
+        .filter(|peer_id| peer_id != &state.local_peer_id && !targets.contains(peer_id))
+        .collect();
+    let candidate_levels = levels(state, &candidates);
+    for peer_id in candidates {
+        // slice4: never distribute device facts to a
+        // blocked / identity-changed contact.
+        if matches!(
+            candidate_levels.get(&peer_id),
+            Some(TrustLevel::Tofu | TrustLevel::Verified)
+        ) {
+            targets.push(peer_id);
         }
     }
     let current: std::collections::BTreeSet<(String, String, u64)> = targets
