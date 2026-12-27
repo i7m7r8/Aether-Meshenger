@@ -31072,13 +31072,33 @@ async fn housekeeping_task(state: Arc<AppState>, node: Arc<Node>, weak: Weak<App
         // the outcome screen; gating on is_some() kept
         // preview/ring posts running forever after a
         // failed call (touch starvation on call page).
-        let call_live = has_live_call(&state) || group_call_app::group_call_live(&state);
-        let full_preview = call_live
+        // A call that is only ringing/connecting has no decoded
+        // frames and no need for a 500 ms PNG + sync_call_ui pass
+        // on the UI thread: running those every half second while
+        // the offer is still in flight is what froze the call
+        // screen (last=drain-exit) for seconds at a time. Status
+        // changes during ringing are driven by state transitions
+        // (schedule_ui_refresh CALL), not by this preview loop.
+        let one_to_one_connected = state
+            .call
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|call| matches!(call.state, aether_media::CallState::Connected)))
+            .unwrap_or(false);
+        let group_connected = if group_call_app::group_call_live(&state) {
+            group_call_app::group_call_ui_state(&state)
+                .map(|group| group.any_leg_connected)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        let call_connected = one_to_one_connected || group_connected;
+        let full_preview = call_connected
             && (remote_frame_arrived || now.saturating_sub(last_call_preview_millis) >= 500);
         // Ring/spotlight repaint between video refreshes so
         // audio-only group calls still pulse with voices.
         let ring_tick =
-            !full_preview && call_live && now.saturating_sub(last_group_ring_millis) >= 120;
+            !full_preview && call_connected && now.saturating_sub(last_group_ring_millis) >= 120;
         if full_preview || ring_tick {
             if full_preview {
                 last_call_preview_millis = now;
