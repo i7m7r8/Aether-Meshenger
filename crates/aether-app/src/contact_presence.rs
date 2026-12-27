@@ -25,7 +25,7 @@ use uuid::Uuid;
 
 use crate::{
     AppState, AppWindow, NodeRequest, PendingContactItem, avatar_index, avatar_initial,
-    display_name_for, ensure_conversation, format_time, is_bn, now_millis, patch_chat_presence, tr,
+    display_name_for, ensure_conversation, format_time, now_millis, patch_chat_presence, tr,
 };
 
 /// App-state keys in the encrypted store; the legacy file
