@@ -1,0 +1,22 @@
+name: apply-patch
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply patch from branch
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin ui-clone-step2
+          git show origin/ui-clone-step2:patch_ui2.b64 | tail -n +2 | base64 -d | gzip -dc > /tmp/ui2.patch
+          git apply --check /tmp/ui2.patch
+          git apply /tmp/ui2.patch
+          git add -A
+          git commit -m "ui: Signal 8.40.2 bubble and composer sync"
+          git push origin HEAD:main
