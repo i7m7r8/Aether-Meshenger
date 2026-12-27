@@ -31083,7 +31083,11 @@ async fn housekeeping_task(state: Arc<AppState>, node: Arc<Node>, weak: Weak<App
             .call
             .lock()
             .ok()
-            .and_then(|guard| guard.as_ref().map(|call| matches!(call.state, aether_media::CallState::Connected)))
+            .and_then(|guard| {
+                guard
+                    .as_ref()
+                    .map(|call| matches!(call.state, aether_media::CallState::Connected))
+            })
             .unwrap_or(false);
         let group_connected = if group_call_app::group_call_live(&state) {
             group_call_app::group_call_ui_state(&state)
