@@ -14757,8 +14757,8 @@ struct MessageItemParams<'a> {
 /// "single" / "start" / "middle" / "end" so the Slint bubble can
 /// collapse its sender-side corners (4dp) and the gap (1dp).
 fn assign_message_clusters(items: &mut [MessageItem], records: &[MessageRecord]) {
-    const CLUSTER_WINDOW_MS: i64 = 3 * 60 * 1000;
-    let meta: HashMap<&str, (&str, i64)> = records
+    const CLUSTER_WINDOW_MS: u64 = 3 * 60 * 1000;
+    let meta: HashMap<&str, (&str, u64)> = records
         .iter()
         .map(|record| {
             (
@@ -14779,7 +14779,7 @@ fn assign_message_clusters(items: &mut [MessageItem], records: &[MessageRecord])
         };
         a_sender == b_sender
             && day_number(a_at) == day_number(b_at)
-            && (a_at - b_at).abs() < CLUSTER_WINDOW_MS
+            && a_at.abs_diff(b_at) < CLUSTER_WINDOW_MS
     };
     let count = items.len();
     for index in 0..count {
