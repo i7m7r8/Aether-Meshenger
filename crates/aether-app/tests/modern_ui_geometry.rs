@@ -144,6 +144,7 @@ fn message(id: &str, sender: &str, text: &str, is_mine: bool, status: &str) -> M
         is_mine,
         time: SharedString::from("12:30"),
         date_label: SharedString::from(""),
+        cluster: SharedString::from("single"),
         status: SharedString::from(status),
         kind: SharedString::from("text"),
         media_label: SharedString::from(""),

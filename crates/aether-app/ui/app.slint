@@ -355,6 +355,12 @@ struct MessageItem {
     // chat view shows a centred pill above the bubble for it.
     // Rust computes it in refresh_messages from sent_millis.
     date-label: string,
+    // Signal CFv2 bubble cluster position: "single", "start",
+    // "middle" or "end" (same sender, same day, within 3
+    // minutes). Collapses the sender-side corners to 4px and
+    // tightens the gap to 1px inside a cluster. Rust computes
+    // it in assign_message_clusters.
+    cluster: string,
     status: string,
     kind: string,
     media-label: string,
@@ -5133,7 +5139,9 @@ export component AppWindow inherits Window {
                         }
                     for msg in messages: msg-row := VerticalLayout {
                         spacing: 4px;
-                        padding-bottom: 6px;
+                        // Signal CFv2: 1dp gap inside a bubble cluster,
+                        // 6dp between clusters.
+                        padding-bottom: msg.cluster == "start" || msg.cluster == "middle" ? 1px : 6px;
                         // Per-post viewport tracking (channel
                         // views): overlap of this row with the
                         // message list, in window coordinates.
@@ -5244,24 +5252,26 @@ export component AppWindow inherits Window {
                                     accessible-action-default => { sheet-msg-mine = msg.is-mine; sheet-msg-deleted = msg.deleted; sheet-delete-armed = ""; sheet-msg-queued = msg.is-mine && msg.status == "queued"; sheet-msg-pinned = msg.pinned; sheet-msg-text = msg.kind == "text" || msg.kind == "reply"; sheet-msg-file = msg.kind == "file" || msg.kind == "video" || msg.kind == "video_note"; more-actions-for = msg.id; } clicked => { sheet-msg-mine = msg.is-mine; sheet-msg-deleted = msg.deleted; sheet-delete-armed = ""; sheet-msg-queued = msg.is-mine && msg.status == "queued"; sheet-msg-pinned = msg.pinned; sheet-msg-text = msg.kind == "text" || msg.kind == "reply"; sheet-msg-file = msg.kind == "file" || msg.kind == "video" || msg.kind == "video_note"; more-actions-for = msg.id; } }
                             }
                             Rectangle {
-                                // Signal bubbles: own = accent blue
-                                // with on-accent text, incoming =
-                                // raised grey with dark text; 16px
-                                // radius, compact padding, max ~75%
-                                // of the width on phones.
-                                background: msg.is-mine ? Theme.own-bubble : col-raised;
-                                // Signal tail: corner nearest the
-                                // sender's edge stays tighter.
-                                border-radius: 18px;
-                                border-bottom-right-radius: msg.is-mine ? Theme.r-tail : 18px;
-                                border-bottom-left-radius: msg.is-mine ? 18px : Theme.r-tail;
+                                // Signal CFv2 bubbles: own = chat colour
+                                // #315FF4, incoming = surfaceVariant
+                                // (#E7EBF3 light / #303133 dark); 18dp
+                                // corners, 4dp collapsed corners on the
+                                // sender's side between grouped bubbles
+                                // (V2ConversationItemShape).
+                                background: msg.is-mine ? Theme.own-bubble : Theme.incoming-bubble;
+                                border-radius: Theme.r-bubble;
+                                border-top-left-radius: (!msg.is-mine && (msg.cluster == "middle" || msg.cluster == "end")) ? Theme.r-tail : Theme.r-bubble;
+                                border-top-right-radius: (msg.is-mine && (msg.cluster == "middle" || msg.cluster == "end")) ? Theme.r-tail : Theme.r-bubble;
+                                border-bottom-right-radius: (msg.is-mine && (msg.cluster == "start" || msg.cluster == "middle")) ? Theme.r-tail : Theme.r-bubble;
+                                border-bottom-left-radius: (!msg.is-mine && (msg.cluster == "start" || msg.cluster == "middle")) ? Theme.r-tail : Theme.r-bubble;
                                 drop-shadow-blur: 6px;
                                 drop-shadow-offset-y: 1px;
                                 drop-shadow-color: #00000014;
                                 // Accent border: multi-select, or
                                 // the message jumped to from search.
-                                border-width: msg.selected || msg.id == highlighted-message-id ? 3px : msg.is-mine ? 0px : 1px;
-                                border-color: msg.selected || msg.id == highlighted-message-id ? col-accent : col-hairline;
+                                // Signal bubbles have no resting border.
+                                border-width: msg.selected || msg.id == highlighted-message-id ? 3px : 0px;
+                                border-color: col-accent;
                                 max-width: is-narrow ? root.width * 0.78 : 560px;
                                 // Long-press opens the action sheet;
                                 // swipe right replies (Signal). Behind
@@ -5319,11 +5329,13 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 VerticalLayout {
-                                    padding-left: 13px;
-                                    padding-right: 13px;
-                                    padding-top: 8px;
-                                    padding-bottom: 8px;
-                                    spacing: 4px;
+                                    // message_bubble_horizontal_padding 12dp,
+                                    // top/bottom padding 7dp (Signal dimens).
+                                    padding-left: 12px;
+                                    padding-right: 12px;
+                                    padding-top: 7px;
+                                    padding-bottom: 7px;
+                                    spacing: 2px;
                                     // Sender name: groups only, incoming only.
                                     if current-chat-kind == "group" && !msg.is-mine: Text {
                                         text: msg.sender;
@@ -5745,20 +5757,25 @@ export component AppWindow inherits Window {
                                     // style, bottom-right inside the
                                     // bubble: ✓ Sent / ✓✓ Delivered /
                                     // ✓✓ Read / ◷ Queued (own only).
+                                    // Footer = Caption 12sp; own footer ink
+                                    // is 80% white (light) / 60% white
+                                    // (dark), incoming is onSurfaceVariant.
                                     HorizontalLayout {
                                         alignment: end;
                                         spacing: 4px;
                                         if msg.edited: Text {
                                             text: S.edited;
-                                            font-size: 11px * Theme.font-scale;
-                                            color: msg.is-mine ? col-on-accent : col-text2;
+                                            font-size: 12px * Theme.font-scale;
+                                            letter-spacing: 0.36px * Theme.font-scale;
+                                            color: msg.is-mine ? (theme-dark ? #FFFFFF99 : #FFFFFFB8) : col-text2;
                                         }
                                         Text {
                                             text: msg.time;
-                                            font-size: 11px * Theme.font-scale;
-                                            color: msg.is-mine ? col-on-accent : col-text2;
+                                            font-size: 12px * Theme.font-scale;
+                                            letter-spacing: 0.36px * Theme.font-scale;
+                                            color: msg.is-mine ? (theme-dark ? #FFFFFF99 : #FFFFFFB8) : col-text2;
                                         }
-                                        if msg.is-mine: SeenTicks { status: msg.status; }
+                                        if msg.is-mine: SeenTicks { status: msg.status; tint: theme-dark ? #FFFFFF99 : #FFFFFFB8; }
                                     }
                                 }
                                 // Select-mode shield (selection-shield):
@@ -6762,16 +6779,13 @@ export component AppWindow inherits Window {
                             // scrolls) and its corner radius
                             // relaxes as it grows.
                             horizontal-stretch: 1;
-                            height: min(max(message-field.preferred-height + 28px, 48px), 140px);
+                            // Signal compose_background: surfaceVariant fill,
+                            // 20dp radius, no border or shadow; min height
+                            // 44dp in Signal, kept at 48px for the touch floor.
+                            height: min(max(message-field.preferred-height + 24px, 48px), 140px);
                             animate height { duration: Theme.motion-fast; }
-                            background: col-raised;
-                            border-radius: self.height > 56px ? 18px : 24px;
-                            border-width: 1px;
-                            border-color: message-field.has-focus ? col-accent : col-hairline;
-                            drop-shadow-blur: 8px;
-                            drop-shadow-offset-y: 1px;
-                            drop-shadow-color: #00000012;
-                            animate border-color { duration: Theme.motion-fast; }
+                            background: Theme.incoming-bubble;
+                            border-radius: 20px;
                             min-width: 0px;
                             // Touch floor: the pill is >=48px
                             // but the field is inset 14px; this
@@ -6811,13 +6825,13 @@ export component AppWindow inherits Window {
                                     accessible-label: S.a11y-voice-message;
                                     accessible-action-default => { root.pick-voice(); } clicked => { root.pick-voice(); } }
                             }
-                            Text { text: S.message-hint; x: 48px; y: 14px; width: parent.width - 48px - (!composer-sendable && !voice-recording ? 96px : 16px); overflow: elide; font-size: 16px * Theme.font-scale; color: col-muted; visible: message-input == ""; }
+                            Text { text: S.message-hint; x: 48px; y: 12px; width: parent.width - 48px - (!composer-sendable && !voice-recording ? 96px : 16px); overflow: elide; font-size: 16px * Theme.font-scale; color: col-text2; visible: message-input == ""; }
                             message-field := TextInput {
                                 accessible-label: S.message-hint;
                                 x: 48px;
-                                y: 14px;
+                                y: 12px;
                                 width: parent.width - 48px - (!composer-sendable && !voice-recording ? 96px : 16px);
-                                height: parent.height - 28px;
+                                height: parent.height - 24px;
                                 min-width: 0px;
                                 // Multiline like Signal: Enter
                                 // inserts a newline, only the send
@@ -6849,11 +6863,11 @@ export component AppWindow inherits Window {
                             // empty, stop while recording.
                             width: 48px;
                             height: 48px;
-                            background: voice-recording ? col-danger-bg : col-accent;
+                            // Signal send/attach circle: filled with the chat
+                            // colour (default #315FF4), 40dp in Signal, kept
+                            // at 48px for the touch floor; flat, no shadow.
+                            background: voice-recording ? col-danger-bg : Theme.own-bubble;
                             border-radius: 24px;
-                            drop-shadow-blur: 10px;
-                            drop-shadow-offset-y: 2px;
-                            drop-shadow-color: #2C6BED40;
                             animate background { duration: Theme.motion-fast; }
                             Icon { name: voice-recording ? "stop" : composer-sendable ? "send" : "plus"; size: 24px; tint: col-on-accent; x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; transform-rotation: attach-open && !composer-sendable && !voice-recording ? 45deg : 0deg; animate transform-rotation { duration: Theme.motion-fast; } }
                             TouchArea {

@@ -220,6 +220,8 @@ export component QueueSummary inherits Rectangle {
 // Pair with S.seen + time under the last read message.
 export component SeenTicks inherits Rectangle {
     in property <string> status;
+    // Footer ink: Signal tints footer icons with the footer text colour.
+    in property <color> tint: #FFFFFF;
     accessible-role: text;
     accessible-label: status == "viewed" ? S.viewed
         : status == "played" ? S.played
@@ -231,7 +233,7 @@ export component SeenTicks inherits Rectangle {
     Icon {
         name: status == "viewed" || status == "played" ? "eye" : status == "read" || status == "delivered" ? "check-double" : status == "sent" ? "check" : status == "failed" ? "alert" : "clock";
         size: 14px;
-        tint: status == "failed" ? #FFD54F : #FFFFFF;
+        tint: status == "failed" ? #FFD54F : tint;
         x: (parent.width - self.width) / 2;
         y: (parent.height - self.height) / 2;
     }

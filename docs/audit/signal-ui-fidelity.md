@@ -85,9 +85,52 @@ Checks: `tools/check_contrast.py`, `tools/check_ui_wiring.py`,
 slint-build 1.19.1 and SLINT_COMPILER_DENY_WARNINGS=1. Not checked:
 rendered pixels on a device.
 
-Next slices (not done yet): conversation bubbles/compose metrics
-(bubble padding 12/7dp, edge margin 32dp), call screen, settings
-rows, Signal icon drawables, bottom-nav behaviour.
+## 2026-12-27 — Signal-Android 8.40.2 source sync (step 2: bubbles + composer)
+
+Source of truth: `signal-android/` v8.40.2. Files read:
+`values/dimens.xml`, `drawable/message_bubble_background_*.xml`,
+`drawable/compose_background.xml`, `layout/v2_conversation_item_text_only_*.xml`,
+`layout/conversation_item_footer.xml`,
+`conversation/v2/items/V2ConversationItemShape.kt`,
+`conversation_v2/ConversationFragment.kt` (button toggle tint),
+`layout/conversation_input_panel.xml`, `values/styles.xml`
+(ComposeEditText), `core/ui/.../text_styles.xml`.
+
+Message bubbles:
+- Clusters (`V2ConversationItemShape`): same sender, same day, within
+  3 minutes; a message with reactions ends its cluster; system rows
+  never cluster. New `MessageItem.cluster` ("single"/"start"/
+  "middle"/"end") is filled by Rust `assign_message_clusters`
+  after album grouping.
+- Corners 18dp (`message_corner_radius`) with 4dp collapsed corners
+  on the sender's side (`message_corner_collapse_radius`); row gap
+  1dp inside a cluster, 6dp between clusters (was one 6px tail on
+  every bubble).
+- Fill: own bubble stays chat colour #315FF4; incoming bubble is
+  now surfaceVariant (#E7EBF3 / #303133) with no resting border
+  (was raised grey + 1px hairline).
+- Padding 12dp sides / 7dp top and bottom (was 13/8); body 16sp.
+  Footer time/Edited is Caption 12sp with 0.03em tracking; own
+  footer ink is 80% white light / 60% white dark; SeenTicks takes
+  the same footer tint.
+
+Composer (`conversation_input_panel.xml` + `compose_background.xml`):
+- Pill: surfaceVariant fill, 20dp radius, flat (no border, no
+  shadow; was raised fill with hairline/accent border + shadow).
+  Min height 48px (Signal 44dp; kept at the 48px touch floor),
+  field inset 12px (Signal paddingVertical 8dp inside 44dp).
+- Hint is onSurfaceVariant (text2). Send/attach circle is filled
+  with the chat colour (#315FF4), flat, no accent shadow; emoji,
+  camera and mic icons stay onSurfaceVariant. Send circle stays
+  48px (Signal 40dp) for the touch floor.
+
+Checks: guard suite (contrast, wiring, touch, feature) passes;
+`app.slint` compiles with slint-build 1.19.1 and
+SLINT_COMPILER_DENY_WARNINGS=1; `cargo fmt --check` clean; CI build
+verified separately. Not checked: rendered pixels on a device.
+
+Next slices (not done yet): call screen, settings rows, Signal icon
+drawables, bottom-nav behaviour.
 
 ## Remaining deviations (honest, not faked)
 - Bottom-nav tabs are Chats/Contacts/Groups/Settings (app feature

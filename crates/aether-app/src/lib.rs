@@ -14750,6 +14750,52 @@ struct MessageItemParams<'a> {
     transfer_labels: &'a HashMap<String, String>,
 }
 
+/// Signal CFv2 bubble clustering (V2ConversationItemShape):
+/// consecutive rows from the same sender on the same day within
+/// 3 minutes form one cluster, and the current row ends the
+/// cluster when it carries reactions. Each row gets
+/// "single" / "start" / "middle" / "end" so the Slint bubble can
+/// collapse its sender-side corners (4dp) and the gap (1dp).
+fn assign_message_clusters(items: &mut [MessageItem], records: &[MessageRecord]) {
+    const CLUSTER_WINDOW_MS: i64 = 3 * 60 * 1000;
+    let meta: HashMap<&str, (&str, i64)> = records
+        .iter()
+        .map(|record| {
+            (
+                record.id.as_str(),
+                (record.sender_id.as_str(), record.sent_millis),
+            )
+        })
+        .collect();
+    let same_cluster = |a: &MessageItem, b: &MessageItem| -> bool {
+        if a.kind == "system" || b.kind == "system" {
+            return false;
+        }
+        let (Some((a_sender, a_at)), Some((b_sender, b_at))) = (
+            meta.get(a.id.as_str()).copied(),
+            meta.get(b.id.as_str()).copied(),
+        ) else {
+            return false;
+        };
+        a_sender == b_sender
+            && day_number(a_at) == day_number(b_at)
+            && (a_at - b_at).abs() < CLUSTER_WINDOW_MS
+    };
+    let count = items.len();
+    for index in 0..count {
+        let start = index == 0 || !same_cluster(&items[index - 1], &items[index]);
+        let end = index + 1 == count
+            || !same_cluster(&items[index], &items[index + 1])
+            || !items[index].reactions.is_empty();
+        items[index].cluster = SharedString::from(match (start, end) {
+            (true, true) => "single",
+            (true, false) => "start",
+            (false, true) => "end",
+            (false, false) => "middle",
+        });
+    }
+}
+
 /// Build one [`MessageItem`] for the message list from a
 /// stored record (text/media label, reactions, poll rows,
 /// video-note state, …).
@@ -14849,6 +14895,7 @@ fn message_item_for(params: MessageItemParams<'_>) -> MessageItem {
         is_mine,
         time: SharedString::from(format_time(record.sent_millis)),
         date_label: SharedString::from(date_label),
+        cluster: SharedString::from("single"),
         status: SharedString::from(record.status.clone()),
         kind: SharedString::from(record.kind.clone()),
         media_label: SharedString::from(media_label_text),
@@ -15248,6 +15295,7 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
     if selected_ids.is_empty() && !in_channel {
         items = group_album_items(state, &records, items, jump_message_id.as_deref());
     }
+    assign_message_clusters(&mut items, &records);
     // Seen ticks + caption from the seen book: a viewed/played
     // event outranks the stored read status, and the caption
     // under the last own seen message carries the real receipt
