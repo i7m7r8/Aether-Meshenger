@@ -247,6 +247,7 @@ fn outbox_entry(last_published_millis: u64, expires_millis: u64) -> MailboxOutbo
         payload: b"sealed-envelope".to_vec(),
         kind: MailboxPayloadKind::Envelope,
         media: None,
+        session_hash: None,
     }
 }
 

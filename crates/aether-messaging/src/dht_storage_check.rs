@@ -952,6 +952,7 @@ mod tests {
             payload: b"x".to_vec(),
             kind: MailboxPayloadKind::Envelope,
             media: None,
+            session_hash: None,
         };
         let receipt = MailboxPublishReceipt {
             min_stored_at: 4,

@@ -169,6 +169,13 @@ pub struct RendezvousLookup {
     pub peers6: Vec<SocketAddrV6>,
     /// Whether the DHT query ran to completion before the timeout.
     pub completed: bool,
+    /// Newest announcement issue time (Unix millis) among the
+    /// accepted candidates, 0 when none carried one. This is
+    /// the peer's own announce timestamp (validated against
+    /// the clock-skew and max-age bounds), not the lookup
+    /// round time, so presence labels can report a real
+    /// "last seen" time.
+    pub latest_issued_millis: u64,
 }
 
 /// One cached `get_peers` answer (see
@@ -985,6 +992,7 @@ impl RendezvousDht {
         let now = now_millis_i64();
         let mut peers: Vec<SocketAddrV4> = Vec::new();
         let mut peers6: Vec<SocketAddrV6> = Vec::new();
+        let mut latest_issued: i64 = 0;
         for (_relay, event) in &outcome.events {
             let Some(envelope) =
                 crate::nostr::verify_event(event, crate::nostr::KIND_ANNOUNCE, &topic)
@@ -1000,6 +1008,7 @@ impl RendezvousDht {
             if issued > now + MAX_SEQ_CLOCK_SKEW_MILLIS || now - issued > ANNOUNCE_MAX_AGE_MILLIS {
                 continue;
             }
+            latest_issued = latest_issued.max(issued);
             let mut cursor = 9usize;
             let count = envelope.get(cursor).copied().unwrap_or(0);
             cursor += 1;
@@ -1050,6 +1059,7 @@ impl RendezvousDht {
             peers,
             peers6,
             completed: outcome.quorum_reached(),
+            latest_issued_millis: u64::try_from(latest_issued).unwrap_or(0),
         }
     }
 
@@ -1205,8 +1215,10 @@ impl RendezvousDht {
         let mut peers: Vec<SocketAddrV4> = Vec::new();
         let mut peers6: Vec<SocketAddrV6> = Vec::new();
         let mut completed = !truncated;
+        let mut latest_issued_millis = 0u64;
         for result in results {
             completed &= result.completed;
+            latest_issued_millis = latest_issued_millis.max(result.latest_issued_millis);
             peers.extend(result.peers);
             peers6.extend(result.peers6);
         }
@@ -1214,6 +1226,7 @@ impl RendezvousDht {
             peers: diversify_candidates(filter_candidates(peers)),
             peers6: cap_candidates6(peers6),
             completed,
+            latest_issued_millis,
         }
     }
 

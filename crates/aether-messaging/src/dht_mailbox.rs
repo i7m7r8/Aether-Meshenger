@@ -667,6 +667,13 @@ pub struct MailboxOutboxEntry {
     /// never bytes). `serde(default)` for old outboxes.
     #[serde(default)]
     pub media: Option<crate::media_mailbox::MailboxMediaSource>,
+    /// BLAKE3 hex tag of the session handshake hash this
+    /// deposit was sealed under. A later handshake replaces
+    /// the session (and the slot keys); an entry whose tag
+    /// no longer matches the current session is stale and
+    /// must be re-deposited, never treated as live mail.
+    #[serde(default)]
+    pub session_hash: Option<String>,
 }
 
 impl std::fmt::Debug for MailboxOutboxEntry {
@@ -3321,6 +3328,7 @@ mod tests {
             payload: b"x".to_vec(),
             kind: MailboxPayloadKind::Envelope,
             media: None,
+            session_hash: None,
         };
         for slot in 0..MANIFEST_SLOTS {
             book.upsert(entry(u128::from(slot) + 1, slot));
@@ -3411,6 +3419,7 @@ mod tests {
             payload: b"x".to_vec(),
             kind: MailboxPayloadKind::Envelope,
             media: None,
+            session_hash: None,
         };
         let mut book = MailboxOutboxBook::default();
         book.upsert(entry(1, 0));

@@ -860,6 +860,27 @@ fn retire_deposit(
     health.remove(message_id);
 }
 
+/// BLAKE3 hex tag stored on an outbox entry for the session
+/// handshake hash it was sealed under.
+fn session_hash_hex(secret: &[u8; 32]) -> String {
+    aether_crypto::blake3_hex(secret)
+}
+
+/// Whether `entry` was sealed under the session currently
+/// installed for its recipient. An older entry (no tag) is
+/// trusted for compatibility; a tagged entry whose session
+/// was replaced is stale: its slot keys no longer match the
+/// keys the recipient polls, so it must be re-deposited.
+fn entry_matches_current_session(state: &AppState, entry: &MailboxOutboxEntry) -> bool {
+    let Some(stored) = entry.session_hash.as_deref() else {
+        return true;
+    };
+    state
+        .session
+        .session_handshake_hash(&entry.to_peer)
+        .is_ok_and(|secret| session_hash_hex(&secret) == stored)
+}
+
 /// Whether an outbox entry is *live* on the DHT mailbox
 /// right now — the only state a chip/diagnostic may call
 /// "on DHT mailbox". Registration alone is not storage:
@@ -890,7 +911,9 @@ pub(crate) fn is_published(state: &AppState, message_id: Uuid) -> bool {
     let now = now_millis();
     let health = load_health(state);
     load_outbox(state).entries.iter().any(|entry| {
-        entry.message_id == message_id && entry_live_published(entry, health.get(message_id), now)
+        entry.message_id == message_id
+            && entry_matches_current_session(state, entry)
+            && entry_live_published(entry, health.get(message_id), now)
     })
 }
 
@@ -913,7 +936,9 @@ pub(crate) fn published_ids(
         .copied()
         .filter(|id| {
             book.entries.iter().any(|entry| {
-                entry.message_id == *id && entry_live_published(entry, health.get(*id), now)
+                entry.message_id == *id
+                    && entry_matches_current_session(state, entry)
+                    && entry_live_published(entry, health.get(*id), now)
             })
         })
         .collect()
@@ -1067,8 +1092,13 @@ async fn publish_queued_inner(
         return false;
     };
     let now = now_millis();
+    let session_tag = session_hash_hex(&secret);
     let mut book = load_outbox(state);
     if let Some(entry) = book.entries.iter().find(|e| e.message_id == message.id)
+        && entry
+            .session_hash
+            .as_deref()
+            .is_none_or(|stored| stored == session_tag)
         && !entry.republish_due(now)
         && entry_live_published(entry, load_health(state).get(message.id), now)
     {
@@ -1218,6 +1248,7 @@ async fn publish_queued_inner(
                 payload,
                 kind,
                 media,
+                session_hash: Some(session_tag.clone()),
             };
             // Register with the keeper in the same encrypted
             // persist as the outbox.
@@ -1679,6 +1710,13 @@ async fn maintain_outbox(state: &Arc<AppState>, dht: &aether_p2p::SharedDhtStore
     let semaphore = Arc::new(tokio::sync::Semaphore::new(SLOT_READ_CONCURRENCY));
     let mut joins = tokio::task::JoinSet::new();
     for entry in book.entries.clone() {
+        // A deposit sealed under a replaced session is not
+        // fetchable at the keys the recipient now polls; a
+        // stale tag makes the flush re-deposit it below
+        // (`publish_queued_inner`), so no read is needed here.
+        if !entry_matches_current_session(state, &entry) {
+            continue;
+        }
         if entry.is_expired(now) {
             retire_deposit(&mut book, &mut seed_entries, &mut health, entry.message_id);
             changed = true;
@@ -1762,6 +1800,9 @@ async fn keeper_tick(state: &Arc<AppState>, dht: &dyn aether_p2p::DhtRecordStore
             continue;
         }
         let peer_id = book.entries[outbox_index].to_peer.clone();
+        if !entry_matches_current_session(state, &book.entries[outbox_index]) {
+            continue;
+        }
         let Ok(secret) = state.session.session_handshake_hash(&peer_id) else {
             continue;
         };
@@ -3910,6 +3951,7 @@ async fn publish_and_register_deposit(
         return false;
     };
     let epoch = mailbox_epoch(now);
+    let session_tag = session_hash_hex(&secret);
     let mut reader = std::io::Cursor::new(payload.as_slice());
     let (receipt, seq, published_millis, expires_millis) = match publish_payload_streaming(
         dht,
@@ -4002,6 +4044,7 @@ async fn publish_and_register_deposit(
         payload,
         kind,
         media: None,
+        session_hash: Some(session_tag.clone()),
     };
     // Merge into freshly loaded books (parallel deposits /
     // keeper tick may have persisted meanwhile), then one
@@ -4018,6 +4061,10 @@ async fn publish_and_register_deposit(
         .entries
         .iter()
         .find(|entry| entry.message_id == message_id)
+        && existing
+            .session_hash
+            .as_deref()
+            .is_none_or(|stored| stored == session_tag)
         && entry_live_published(existing, health.get(message_id), now)
     {
         return true;
@@ -4390,6 +4437,7 @@ mod tests {
             payload: b"envelope".to_vec(),
             kind: MailboxPayloadKind::Envelope,
             media: None,
+            session_hash: None,
         }
     }
 

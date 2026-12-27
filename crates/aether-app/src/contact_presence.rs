@@ -383,6 +383,8 @@ impl PresenceSnapshot {
                         let mut freshness = *freshness;
                         freshness.fresh = book.is_fresh(peer_id)
                             && !announcement_age_out(freshness.last_round_millis, now);
+                        freshness.last_issued_millis =
+                            book.issued.get(peer_id).copied().unwrap_or(0);
                         (peer_id.clone(), freshness)
                     })
                     .collect()
@@ -443,28 +445,46 @@ impl PresenceSnapshot {
         )
         .or_else(|| {
             // slice10: announcement layer under the heartbeat.
+            // The peer's own announce timestamp (when carried)
+            // is the honest last-seen anchor; the poll round
+            // time is only the fallback for older records.
             let freshness = if self.privacy.may_see(eligible) {
                 match &live {
                     Some((live_freshness, _)) => *live_freshness,
                     None => self.freshness.get(peer_id).copied(),
                 }
-                .filter(|freshness| freshness.fresh)
             } else {
                 None
             }?;
-            let age_mins = now.saturating_sub(freshness.last_seen_millis()) / 60_000;
-            let label = if age_mins == 0 {
-                tr(state, "Active now", "এখন সক্রিয়").to_string()
-            } else if is_bn(state) {
-                format!("সম্প্রতি সক্রিয় · {age_mins} মিনিট আগে দেখা")
+            let last_seen = if freshness.last_issued_millis > 0 {
+                freshness.last_issued_millis
             } else {
-                format!("Active recently · seen {age_mins}m ago")
+                freshness.last_seen_millis()
             };
-            Some(PresenceBadge {
-                state: "offline",
-                a11y_label: label.clone(),
-                label,
-            })
+            if last_seen == 0
+                || now.saturating_sub(last_seen) > ANNOUNCEMENT_LAST_SEEN_VISIBLE_MILLIS
+            {
+                return None;
+            }
+            if freshness.fresh {
+                // Seen in the current polling round: show the
+                // active state with the filled green disc.
+                let label = tr(state, "Active now", "এখন সক্রিয়").to_string();
+                Some(PresenceBadge {
+                    state: "online",
+                    a11y_label: label.clone(),
+                    label,
+                })
+            } else {
+                // No fresh sighting: say when they were last
+                // seen, with the hollow ring (not proven online).
+                let label = last_seen_label(state, last_seen, now);
+                Some(PresenceBadge {
+                    state: "offline",
+                    a11y_label: label.clone(),
+                    label,
+                })
+            }
         });
         // slice10: presence note appended to the header label,
         // privacy-gated; a fresh note alone still renders.
@@ -4540,7 +4560,16 @@ pub struct AnnouncementFreshness {
     pub fresh: bool,
     /// Last complete round (millis).
     pub last_round_millis: u64,
+    /// Peer's own newest announcement issue time (millis, 0 =
+    /// none): the real "last seen" anchor, unlike the poll
+    /// round time, which stays fresh while an old record is
+    /// still within its relay retention window.
+    pub last_issued_millis: u64,
 }
+
+/// How long a last-seen label derived from announcement
+/// presence stays visible after the last sighting.
+pub const ANNOUNCEMENT_LAST_SEEN_VISIBLE_MILLIS: u64 = 24 * 60 * 60 * 1000;
 
 /// slice10: both-empty rounds required before announcement
 /// presence drops (one empty round is DHT churn, not absence).
@@ -4688,6 +4717,8 @@ pub const fn announcement_grace_millis() -> u64 {
 /// observations.
 struct AnnouncementBook {
     freshness: HashMap<String, AnnouncementFreshness>,
+    /// Peer's own newest announcement issue time (millis).
+    issued: HashMap<String, u64>,
     demand: PresenceDemand,
     refcount: aether_p2p::PresenceRefcount,
     /// Owners the refcount currently reports present (mirror
@@ -4710,6 +4741,7 @@ impl Default for AnnouncementBook {
     fn default() -> Self {
         Self {
             freshness: HashMap::new(),
+            issued: HashMap::new(),
             demand: PresenceDemand::default(),
             refcount: aether_p2p::PresenceRefcount::new(announcement_grace_millis()),
             reported: std::collections::HashSet::new(),
@@ -4865,6 +4897,7 @@ pub fn announcement_freshness(peer_id: &str) -> Option<AnnouncementFreshness> {
     // aged out by wall clock if polling stopped.
     freshness.fresh =
         book.is_fresh(peer_id) && !announcement_age_out(freshness.last_round_millis, now_millis());
+    freshness.last_issued_millis = book.issued.get(peer_id).copied().unwrap_or(0);
     Some(freshness)
 }
 
@@ -5101,28 +5134,30 @@ async fn announcement_poll_round(state: &Arc<AppState>) {
                         ep,
                         aether_messaging::RendezvousPurpose::Presence,
                     ) else {
-                        return EpochObservation::Unknown;
+                        return (EpochObservation::Unknown, 0);
                     };
                     let lookup = dht
                         .lookup_peers(infohash, std::time::Duration::from_secs(5))
                         .await;
-                    if !lookup.peers.is_empty() || !lookup.peers6.is_empty() {
+                    let observation = if !lookup.peers.is_empty() || !lookup.peers6.is_empty() {
                         EpochObservation::Seen
                     } else if lookup.completed {
                         EpochObservation::Empty
                     } else {
                         EpochObservation::Unknown
-                    }
+                    };
+                    (observation, lookup.latest_issued_millis)
                 }
             };
             let (current, previous) =
                 tokio::join!(lookup_epoch(epoch), lookup_epoch(epoch.saturating_sub(1)));
-            (peer_id, current, previous)
+            (peer_id, current.0, previous.0, current.1.max(previous.1))
         }));
     }
     let mut round: Vec<(String, EpochObservation, EpochObservation)> = Vec::new();
+    let mut issued_updates: Vec<(String, u64)> = Vec::new();
     for lookup_task in tasks {
-        if let Ok((peer_id, current, previous)) = lookup_task.await {
+        if let Ok((peer_id, current, previous, issued)) = lookup_task.await {
             // Incomplete observations (any Unknown, no Seen)
             // are not fed as complete: the owner keeps its
             // reported state via the keep-alive feed.
@@ -5130,6 +5165,9 @@ async fn announcement_poll_round(state: &Arc<AppState>) {
                 || previous == EpochObservation::Seen
                 || (current == EpochObservation::Empty && previous == EpochObservation::Empty);
             if complete {
+                if issued > 0 {
+                    issued_updates.push((peer_id.clone(), issued));
+                }
                 round.push((peer_id, current, previous));
             }
         }
@@ -5143,9 +5181,12 @@ async fn announcement_poll_round(state: &Arc<AppState>) {
     // slice10: PresenceRefcount drives the badge per-owner
     // (epoch values refcounted + grace anti-flap); changed
     // owners are logged by id only, next label read repaints.
-    let changed = announcement_book()
-        .lock()
-        .map_or_default(|mut book| book.observe_round(&round, epoch, now));
+    let changed = announcement_book().lock().map_or_default(|mut book| {
+        for (peer_id, issued) in issued_updates {
+            book.issued.insert(peer_id, issued);
+        }
+        book.observe_round(&round, epoch, now)
+    });
     for peer_id in changed {
         tracing::info!("announcement presence changed for {peer_id}");
         // Announcement-presence trigger: peer is publishing
