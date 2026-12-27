@@ -1,16 +1,24 @@
 // theme.slint — Signal Messenger design tokens (layout/visual fidelity;
 // own code/assets, Aether brand name kept).
 //
+// Values below are copied from the Signal-Android 8.40.2 source
+// (commit c05596c, cloned in signal-android/): core_colors.xml,
+// material3_colors_light.xml, material3_colors_dark.xml,
+// light_colors.xml, dark_colors.xml and ChatColorsPalette.Bubbles.
+//
 // Drop-in: copy to crates/aether-app/ui/theme.slint and
 //   import { Theme } from "theme.slint";
 // Rust drives it through the existing properties: set
 // Theme.dark from SettingsRecord.theme, Theme.accent is FIXED
 // brand cobalt (accent picker removed — see REPORT.md §2).
 //
-// Signal blue #2C6BED = primary/action/own-bubble/active/unread.
-// Everything else is Signal-neutral: white/black surfaces, grey
-// secondary text and incoming bubbles. Green is presence/call-accept
-// only; it is never chrome, badges, ticks or buttons.
+// Signal blue: light = core_ultramarine #2C6BED (buttons), dark
+// keeps #2C6BED so white label text stays AA (Signal dark uses
+// core_ultramarine_light #6191F3, which fails white 4.5:1).
+// Own bubble = Signal default chat colour ULTRAMARINE #315FF4.
+// Surfaces/ink = Material 3 palette Signal maps in material3_colors_*.xml.
+// Green is presence/call-accept only; it is never chrome, badges,
+// ticks or buttons.
 
 export global Theme {
     // white-default: light is the first-run/implicit default;
@@ -40,38 +48,47 @@ export global Theme {
     out property <duration> motion: reduced-motion ? 0ms : 220ms;
     out property <duration> motion-slow: reduced-motion ? 0ms : 300ms;
     // Fixed brand pair — do not wire to the old accent picker.
+    // core_ultramarine / core_ultramarine_dark / primaryContainer
+    // (dark container is one tonal step below M3 #464B5C so the
+    // dark teal presence dot clears 3.0 non-text contrast on it).
     out property <color> cobalt: #2C6BED;
-    out property <color> cobalt-deep: #1D4FB8;
-    out property <color> cobalt-soft: dark ? #1E3557 : #E5EEFC;
+    out property <color> cobalt-deep: #1851B4;
+    out property <color> cobalt-soft: dark ? #333A4D : #D2DFFB;
     out property <color> teal: #00A651;
     out property <color> teal-deep: #007A3D;
     out property <color> teal-soft: dark ? #123324 : #E2F4E9;
     out property <color> on-teal: #FFFFFF;
     out property <color> on-cobalt: #FFFFFF;
     out property <brush> brand-gradient: #2C6BED;
-    out property <brush> own-bubble: #2C6BED;
+    // ChatColorsPalette.Bubbles.ULTRAMARINE (Signal default bubble).
+    out property <brush> own-bubble: #315FF4;
 
-    // Surfaces — Signal: pure white light, neutral black/grey dark
-    // (no navy, no blue-grey tint anywhere).
-    out property <color> window:  dark ? #000000 : #FFFFFF;
-    out property <color> bg:      dark ? #000000 : #FFFFFF;
-    out property <color> surface: dark ? #1B1B1B : #FFFFFF;
-    out property <color> raised:  dark ? #2C2C2C : #F0F0F0;
-    out property <color> btn:     dark ? #3A3A3A : #E9E9EB;
-    out property <color> border:  dark ? #3D3D3D : #D9D9D9;
-    out property <color> hairline: dark ? #2A2A2A : #EDEDED;
-    out property <color> text:    dark ? #F2F2F2 : #1B1B1B;
-    out property <color> text2:   dark ? #B3B3B3 : #5E5E5E;
-    // Muted must stay AA (>=4.5) on raised as well as window:
-    // light #666666 = 5.74/5.04/4.74 (window/raised/btn),
-    // dark #A8A8A8 = 8.83/5.87/4.78. Guard: tools/check_contrast.py.
-    out property <color> muted:   dark ? #A8A8A8 : #666666;
-    // Cobalt as *text* (badges/links): plain cobalt on dark
-    // cobalt-soft is 2.60 (fail); this pair is 6.13 dark /
-    // 7.34 light on white. Fills keep plain cobalt.
-    out property <color> cobalt-text: dark ? #93B8F7 : #1D4FB8;
-    out property <color> danger:  dark ? #FF8A80 : #C81E1E;
-    out property <color> danger-bg: #C81E1E; // white on it 5.74 (was 3.91)
+    // Surfaces — Signal Material 3 palette: light colourSurface
+    // #FBFCFF (not pure white), dark colourSurface #1B1C1F;
+    // raised = colourSurface1, btn = button_secondary
+    // (core_grey_05 / core_grey_75), hairline = divider_minor,
+    // border = colourOutline.
+    out property <color> window:  dark ? #1B1C1F : #FBFCFF;
+    out property <color> bg:      dark ? #1B1C1F : #FBFCFF;
+    out property <color> surface: dark ? #1B1C1F : #FBFCFF;
+    out property <color> raised:  dark ? #23242A : #F1F3F8;
+    out property <color> btn:     dark ? #3B3B3B : #E9E9E9;
+    out property <color> border:  dark ? #5C5E65 : #808389;
+    out property <color> hairline: dark ? #3B3B3B : #D4D4D4;
+    // text = colourOnSurface, text2 = colourOnSurfaceVariant.
+    out property <color> text:    dark ? #E2E1E5 : #1B1B1D;
+    out property <color> text2:   dark ? #BEBFC5 : #545863;
+    // Signal paints dates/hints with colourOnSurfaceVariant; it
+    // clears AA 4.5 on window/surface/raised/btn/soft in both modes.
+    // Guard: tools/check_contrast.py.
+    out property <color> muted:   dark ? #BEBFC5 : #545863;
+    // Cobalt as *text* (badges/links) = Material 3 colourPrimary
+    // (light #2C58C3 / dark #B6C5FA); plain cobalt fails on soft.
+    // Fills keep plain cobalt.
+    out property <color> cobalt-text: dark ? #B6C5FA : #2C58C3;
+    // Material 3 colourError.
+    out property <color> danger:  dark ? #FFB4A9 : #BA1B1B;
+    out property <color> danger-bg: #BA1B1B; // white on it clears 4.5
     out property <color> danger-soft: dark ? #3A1A1A : #FDECEC;
     out property <color> amber:   dark ? #FFB224 : #A63F06;
     out property <color> amber-bg: dark ? #3A2A08 : #FFFAEB;
@@ -82,18 +99,20 @@ export global Theme {
     // Interaction / on-dark tokens (2026-12-20 polish).
     // pressed: row/control press feedback on every surface.
     // focus: keyboard/TalkBack focus ring, AA non-text (>=3)
-    // on window/surface/raised in both modes (cobalt-text
-    // values, guard-checked). on-dark*: text/icon on the
-    // always-black call/media surfaces, theme-independent.
+    // on window/surface/raised in both modes (colourPrimary,
+    // guard-checked). on-dark*: text/icon on the always-black
+    // call/media surfaces, theme-independent.
     out property <color> pressed: dark ? #FFFFFF14 : #0000000F;
-    out property <color> focus: dark ? #93B8F7 : #1D4FB8;
+    out property <color> focus: dark ? #B6C5FA : #2C58C3;
     out property <color> on-dark: #FFFFFF;
     out property <color> on-dark-2: #C9C9C9;
     out property <color> call-control: #FFFFFF2E;
     out property <color> call-control-border: #FFFFFF40;
-    out property <color> incoming-bubble: dark ? #2C2C2C : #F0F0F0;
-    out property <color> selection-bg: dark ? #1E3557 : #C9DCF8;
-    out property <color> selection-fg: dark ? #F2F2F2 : #1B1B1B;
+    // conversation_item_recv_bubble_color_normal = colourSurfaceVariant.
+    out property <color> incoming-bubble: dark ? #303133 : #E7EBF3;
+    // M3 primaryContainer with its matching ink.
+    out property <color> selection-bg: dark ? #464B5C : #D2DFFB;
+    out property <color> selection-fg: dark ? #E2E1E5 : #1B1B1D;
 
     // Shape / spacing / type scale (4pt grid).
     out property <length> r-bubble: 18px;

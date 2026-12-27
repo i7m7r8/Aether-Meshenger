@@ -43,6 +43,52 @@ except the brand-note string, updated in both languages.
 - Stories ring: solid blue unseen / grey seen (was gradient).
 - Typing bubble dots grey; typing text Signal blue.
 
+## 2026-12-27 — Signal-Android 8.40.2 source sync (step 1)
+
+Source of truth: Signal-Android clone `signal-android/` at v8.40.2
+(commit c05596c). Files read: `core/ui/.../values/core_colors.xml`,
+`material3_colors_light.xml`, `material3_colors_dark.xml`,
+`app/.../values/light_colors.xml`, `values-night/dark_colors.xml`,
+`layout/conversation_list_item_view.xml`,
+`conversationlist/ConversationListItem.java` and
+`conversation/colors/ChatColorsPalette.kt`.
+
+Theme (`theme.slint`):
+- Surfaces/ink now use Signal's Material 3 palette instead of pure
+  white/neutral grey: window/surface `#FBFCFF` light / `#1B1C1F` dark;
+  raised `#F1F3F8` / `#23242A`; btn `#E9E9E9` / `#3B3B3B`; border
+  `#808389` / `#5C5E65`; hairline `#D4D4D4` / `#3B3B3B`; text
+  `#1B1B1D` / `#E2E1E5`; text2 and muted `#545863` / `#BEBFC5`.
+- Own bubble is Signal's default chat colour (ULTRAMARINE `#315FF4`,
+  was `#2C6BED`); incoming bubble is colourSurfaceVariant `#E7EBF3` /
+  `#303133`.
+- Accent text/focus/selection use colourPrimary (`#2C58C3` /
+  `#B6C5FA`) and primaryContainer (`#D2DFFB` / dark `#333A4D`, one
+  step below M3 `#464B5C` so the teal dot keeps 3.0 contrast); danger
+  is colourError `#BA1B1B` / `#FFB4A9`. Button fill stays core
+  ultramarine `#2C6BED` in both modes (Signal dark `#6191F3` fails
+  white 4.5:1).
+
+Chat list rows (Signal `conversation_list_item_view.xml` +
+`ConversationListItem.java`):
+- Row 84dp min height (was 72), 48dp avatar (was 52; shared-element
+  flight updated to 48px, row offset 18px), 16dp gutter, 20dp gap to
+  text, hairline starts at the text column (84px).
+- Name BodyLarge 16sp normal weight; summary BodyMedium 14sp, up to
+  2 lines with elide, secondary ink, never bold. Unread state is the
+  date (medium weight, primary ink, not blue) plus the count badge
+  (min 18dp, 13sp medium, 6dp side padding). `col-text-strong` was
+  removed because nothing reads it after this change.
+
+Checks: `tools/check_contrast.py`, `tools/check_ui_wiring.py`,
+`tools/check_touch_targets.py` pass; `app.slint` compiles with
+slint-build 1.19.1 and SLINT_COMPILER_DENY_WARNINGS=1. Not checked:
+rendered pixels on a device.
+
+Next slices (not done yet): conversation bubbles/compose metrics
+(bubble padding 12/7dp, edge margin 32dp), call screen, settings
+rows, Signal icon drawables, bottom-nav behaviour.
+
 ## Remaining deviations (honest, not faked)
 - Bottom-nav tabs are Chats/Contacts/Groups/Settings (app feature
   structure), not Signal's Chats/Calls/Stories.

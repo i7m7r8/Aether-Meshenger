@@ -869,7 +869,6 @@ export component AppWindow inherits Window {
     property <color> col-text: Theme.text;
     property <color> col-text2: Theme.text2;
     property <color> col-muted: Theme.muted;
-    property <color> col-text-strong: Theme.text;
     property <color> col-on-chip: Theme.text;
     property <color> col-on-accent: Theme.on-cobalt;
     property <color> col-on-dark-2: #C9C9C9;
@@ -1677,13 +1676,13 @@ export component AppWindow inherits Window {
     property <int> sheet-chat-unread: 0;
     property <string> sheet-chat-initial: "";
     property <int> sheet-chat-avatar-index: 0;
-    // Shared-element avatar flight: row avatar (52px) morphs to
+    // Shared-element avatar flight: row avatar (48px) morphs to
     // the conversation header avatar (40px) on narrow screens.
     property <bool> shared-visible: false;
     property <bool> shared-armed: false;
     property <length> shared-x: 0px;
     property <length> shared-y: 0px;
-    property <length> shared-size: 52px;
+    property <length> shared-size: 48px;
     property <string> shared-initial: "";
     property <int> shared-avatar-index: 0;
     // Reverse flight (header -> row): the row avatar origin and
@@ -2843,7 +2842,7 @@ export component AppWindow inherits Window {
         triggered => { shared-visible = false; }
     }
     // Reverse flight: one frame at the header spot, then fly
-    // back to the remembered row avatar (40px -> 52px).
+    // back to the remembered row avatar (40px -> 48px).
     Timer {
         interval: 16ms;
         running: shared-reverse-armed;
@@ -2851,7 +2850,7 @@ export component AppWindow inherits Window {
             shared-reverse-armed = false;
             shared-x = shared-origin-x;
             shared-y = shared-origin-y;
-            shared-size = 52px;
+            shared-size = 48px;
         }
     }
     // Flight landed: now clear the chat so the list (with the
@@ -3946,7 +3945,8 @@ export component AppWindow inherits Window {
                         // "Chats") rides on the first row of
                         // each section; Rust sets `section`.
                         property <length> section-h: chat.section != "" ? 38px : 0px;
-                        height: 72px * Theme.layout-scale + section-h;
+                        // Signal conversation_list_item_view: minHeight 84dp.
+                        height: 84px * Theme.layout-scale + section-h;
                         clip: true;
                         background: col-bg;
                         if chat.section != "": Text {
@@ -3996,7 +3996,9 @@ export component AppWindow inherits Window {
                             animate x { duration: gesture.swiping || Theme.reduced-motion ? 0ms : 220ms; easing: ease-out; }
                             animate background { duration: Theme.motion-fast; }
                             HorizontalLayout {
-                                spacing: 12px;
+                                // Signal row: gutter 16dp, avatar 48dp,
+                                // name marginStart 20dp, date column end.
+                                spacing: 20px;
                                 padding-left: 16px;
                                 padding-right: 16px;
                                 cross-axis-alignment: center;
@@ -4007,7 +4009,7 @@ export component AppWindow inherits Window {
                                     show-presence: chat.presence-known;
                                     presence-state: chat.presence-state;
                                     presence-label: chat.presence-label;
-                                    size: 52px;
+                                    size: 48px;
                                 }
                                 VerticalLayout {
                                     horizontal-stretch: 1;
@@ -4016,9 +4018,10 @@ export component AppWindow inherits Window {
                                     HorizontalLayout {
                                         spacing: 6px;
                                         Text {
+                                            // Signal.Text.BodyLarge: 16sp normal.
                                             text: chat.name;
                                             font-size: 16px * Theme.font-scale;
-                                            font-weight: chat.unread > 0 ? 600 : 500;
+                                            font-weight: 400;
                                             color: col-text;
                                             horizontal-stretch: 1;
                                             min-width: 0px;
@@ -4032,14 +4035,19 @@ export component AppWindow inherits Window {
                                         if chat.muted: Icon { name: "bell-off"; size: 15px; tint: col-muted; }
                                         if chat.reminder-label != "": Icon { name: "clock"; size: 15px; tint: col-accent-text; }
                                     }
+                                    // Signal summary: BodyMedium 14sp, up to two
+                                    // lines, secondary ink; unread state is shown
+                                    // by the date weight/ink and the count badge.
                                     // slice11: preview precedence
                                     // typing > draft > failed > last.
                                     Text {
                                         text: chat.preview-kind == "typing" ? (chat.typing-text != "" ? chat.typing-text : S.typing) : chat.preview-kind == "draft" ? S.row-draft + ": " + chat.draft-text : chat.preview-kind == "failed" ? S.row-failed + ": " + chat.last-message : chat.last-message == "" ? S.no-messages : chat.last-message;
                                         font-size: 14px * Theme.font-scale;
                                         font-italic: chat.preview-kind == "typing";
-                                        font-weight: chat.unread > 0 ? 600 : 400;
-                                        color: chat.preview-kind == "typing" || chat.preview-kind == "draft" ? col-accent-text : chat.preview-kind == "failed" ? col-danger : chat.unread > 0 ? col-text-strong : col-text2;
+                                        font-weight: 400;
+                                        color: chat.preview-kind == "typing" || chat.preview-kind == "draft" ? col-accent-text : chat.preview-kind == "failed" ? col-danger : col-text2;
+                                        wrap: word-wrap;
+                                        max-lines: 2;
                                         overflow: elide;
                                     }
                                 }
@@ -4050,25 +4058,34 @@ export component AppWindow inherits Window {
                                 VerticalLayout {
                                     spacing: 4px;
                                     alignment: center;
+                                    // Signal date: BodyMedium, medium weight + primary ink
+                                    // while unread, regular + secondary ink when read.
                                     Text {
                                         text: chat.time;
-                                        font-size: 12px * Theme.font-scale;
-                                        font-weight: chat.unread > 0 ? 600 : 400;
-                                        color: chat.unread > 0 ? col-accent-text : col-muted;
+                                        font-size: 14px * Theme.font-scale;
+                                        font-weight: chat.unread > 0 ? 500 : 400;
+                                        color: chat.unread > 0 ? col-text : col-text2;
                                         horizontal-alignment: right;
                                     }
                                     if chat.unread > 0: HorizontalLayout {
                                         alignment: end;
                                         Rectangle {
-                                            // Signal greys the badge of a muted chat.
-                                            min-width: 22px; height: 22px; background: chat.muted ? col-muted : col-accent; border-radius: 11px;
+                                            // Signal unread count: LabelMedium 13sp,
+                                            // minWidth 18dp, 6dp side padding, full pill.
+                                            // Greys the badge of a muted chat.
+                                            min-width: 18px * Theme.layout-scale;
+                                            height: 18px * Theme.layout-scale;
+                                            background: chat.muted ? col-muted : col-accent;
+                                            border-radius: 9px * Theme.layout-scale;
                                             HorizontalLayout { padding-left: 6px; padding-right: 6px;
-                                                Text { text: chat.unread-text; font-size: 11px * Theme.font-scale; font-weight: 700; color: white; horizontal-alignment: center; vertical-alignment: center; } }
+                                                Text { text: chat.unread-text; font-size: 13px * Theme.font-scale; font-weight: 500; color: white; horizontal-alignment: center; vertical-alignment: center; } }
                                         }
                                     }
                                 }
                             }
-                            Rectangle { x: 80px; y: parent.height - 1px; width: parent.width - 80px; height: 1px; background: col-hairline; }
+                            // Inset hairline starts at the text column
+                            // (16 gutter + 48 avatar + 20 gap = 84).
+                            Rectangle { x: 84px; y: parent.height - 1px; width: parent.width - 84px; height: 1px; background: col-hairline; }
                         }
                         gesture := GestureArea {
                             y: section-h;
@@ -4105,12 +4122,13 @@ export component AppWindow inherits Window {
                                         shared-initial = chat.initial;
                                         shared-avatar-index = chat.avatar-index;
                                         shared-x = chat-row.absolute-position.x + 16px;
-                                        shared-y = chat-row.absolute-position.y + 10px;
+                                        // 84px row, 48px avatar centered: top inset 18px.
+                                        shared-y = chat-row.absolute-position.y + 18px;
                                         shared-origin-x = shared-x;
                                         shared-origin-y = shared-y;
                                         shared-chat = chat.name;
                                         shared-returning = false;
-                                        shared-size = 52px;
+                                        shared-size = 48px;
                                         shared-visible = true;
                                         shared-armed = true;
                                         conv-enter = 0;
