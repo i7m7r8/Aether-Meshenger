@@ -10664,6 +10664,26 @@ fn crash_log_append_sync(line: &str, sync: bool) {
     }
 }
 
+/// Append one delivery-status diagnostic line (reason codes, counts
+/// and ages only — never message content or peer identities) to the
+/// same bounded app log shown under Settings → About, and mirror it
+/// to logcat.
+pub(crate) fn delivery_log_append(detail: &str) {
+    crash_log_append(&format!("delivery {detail}"));
+    info!("delivery {detail}");
+}
+
+/// Repaint after a background delivery-status change (for example a
+/// mailbox acknowledgement flipping a queued bubble to delivered):
+/// the open conversation ticks and the chat-list/queue banner follow
+/// at once instead of waiting for the next unrelated refresh.
+pub(crate) fn refresh_delivery_status(state: &Arc<AppState>) {
+    let Some(weak) = app_weak() else {
+        return;
+    };
+    schedule_ui_refresh(state, &weak, ui_refresh::CHATS | ui_refresh::MESSAGES);
+}
+
 /// Record one breadcrumb (action name only — never peer
 /// ids, message content or file names).
 pub(crate) fn crash_breadcrumb(action: &str) {
@@ -15305,6 +15325,7 @@ fn refresh_messages_inner(app: &AppWindow, state: &AppState, cascade: bool) {
         .any(|item| item.is_mine && item.status == "queued")
     {
         let label = retry_chip_app::label_for_conversation(state, conversation_id);
+        retry_chip_app::log_diagnostics(state, conversation_id);
         for item in items
             .iter_mut()
             .filter(|item| item.is_mine && item.status == "queued")

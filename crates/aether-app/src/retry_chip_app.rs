@@ -1,12 +1,12 @@
-//! Queued-message retry countdown chip (innovation, UI).
+//! Queued-message retry chip (innovation, UI).
 //!
-//! Signal/Telegram show a bare clock on a queued message: no
-//! idea whether the next attempt is in five seconds or fifteen
-//! minutes, or how many attempts already failed. The delivery
-//! planner already knows — it parks an unreachable peer behind
-//! an adaptive retry gate — so each own queued bubble now
-//! carries a small chip with the real countdown to the next
-//! attempt and the consecutive-failure count behind it.
+//! The inbox chip stays short and human: plain words for the
+//! current step (waiting to connect, will deliver when they are
+//! online, trying again in 18s) plus Send now. The technical
+//! detail — reason codes, exact counts, ages, transport stages —
+//! is built separately ([`detail_for_conversation`]) and written
+//! to the app log shown under Settings → About, never rendered
+//! in the inbox.
 //!
 //! Honesty rules:
 //! - The countdown is the planner gate itself
@@ -250,10 +250,87 @@ fn partial_mailbox_label(published: usize, total: usize, bn: bool) -> String {
     }
 }
 
-/// Chip text for one conversation, from the planner book.
-/// Read-only: computing the label never dials or mutates.
-#[expect(clippy::too_many_lines)] // one cohesive chip-label decision flow
+/// Short, human bubble label for one conversation. The inbox shows
+/// only this: plain words, no reason codes, ages or transport
+/// stages. The full diagnostic text is built by
+/// [`detail_for_conversation`] and recorded in the app log shown
+/// under Settings → About. Read-only: computing it never dials.
 pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uuid) -> String {
+    let Some(record) = conversation_record(state, conversation_id) else {
+        return String::new();
+    };
+    let others: Vec<&String> = record
+        .members
+        .iter()
+        .filter(|member| *member != &state.local_peer_id)
+        .collect();
+    if others.is_empty() {
+        return String::new();
+    }
+    let bn = is_bn(state);
+    let queued_ids: Vec<uuid::Uuid> = state
+        .store
+        .list_messages()
+        .unwrap_or_default()
+        .iter()
+        .filter(|record| {
+            record.sender_id == state.local_peer_id
+                && record.status == "queued"
+                && record.conversation_id == conversation_id.to_string()
+        })
+        .filter_map(|record| uuid::Uuid::parse_str(&record.id).ok())
+        .collect();
+    let published = dht_mailbox_app::published_ids(state, &queued_ids);
+    if !queued_ids.is_empty() && published.len() == queued_ids.len() {
+        return pick(
+            bn,
+            "Will deliver when they are online",
+            "তারা অনলাইন হলেই পৌঁছাবে",
+        )
+        .to_string();
+    }
+    if !published.is_empty() {
+        return pick(bn, "Sending…", "পাঠানো হচ্ছে…").to_string();
+    }
+    let pending = state.contact_book.lock().is_ok_and(|book| {
+        others.iter().any(|peer_id| {
+            matches!(
+                book.state(peer_id.as_str()),
+                Some(aether_messaging::contact::ContactState::PendingOutgoing)
+            )
+        })
+    });
+    if pending {
+        return pick(bn, "Waiting for them to accept", "তাদের গ্রহণের অপেক্ষায়").to_string();
+    }
+    if !others
+        .iter()
+        .all(|peer_id| state.session.has_session(peer_id.as_str()))
+    {
+        return pick(bn, "Waiting to connect", "সংযোগের অপেক্ষায়").to_string();
+    }
+    let gates: Vec<(i64, u32)> = others
+        .iter()
+        .filter_map(|peer_id| delivery_planner_app::explain_peer(state, peer_id).1)
+        .collect();
+    if gates.is_empty() {
+        return pick(bn, "Waiting to send", "পাঠানোর অপেক্ষায়").to_string();
+    }
+    let soonest = gates.iter().map(|gate| gate.0).min().unwrap_or(0);
+    let wait = wait_label(soonest, bn);
+    if bn {
+        format!("{wait} পরে আবার চেষ্টা")
+    } else {
+        format!("Trying again in {wait}")
+    }
+}
+
+/// Full diagnostic text for one conversation, from the planner book
+/// (reason codes, counts, ages, transport stages). Written to the
+/// app log for Settings → About, never rendered in the inbox.
+/// Computing it never dials.
+#[expect(clippy::too_many_lines)] // one cohesive diagnostic decision flow
+pub(crate) fn detail_for_conversation(state: &AppState, conversation_id: uuid::Uuid) -> String {
     let Some(record) = conversation_record(state, conversation_id) else {
         return String::new();
     };
@@ -459,6 +536,67 @@ pub(crate) fn label_for_conversation(state: &AppState, conversation_id: uuid::Uu
     format!("{label}{relay_suffix}{}", wake_suffix(state, &others))
 }
 
+/// Upper-case reason-code signature of a diagnostic text, so the
+/// one-second tick logs only when the blocking step changes (ages
+/// tick every second and must not flood the bounded app log).
+fn detail_signature(detail: &str) -> String {
+    let mut codes: Vec<&str> = detail
+        .split(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+        .filter(|token| token.len() >= 3 && token.chars().any(|c| c.is_ascii_uppercase()))
+        .collect();
+    codes.sort_unstable();
+    codes.dedup();
+    codes.join(",")
+}
+
+/// Record the current delivery diagnostic in the app log (Settings →
+/// About). Computed at most every 30 s; a new line is written when
+/// the blocker signature changes, else at most once per 5 minutes.
+pub(crate) fn log_diagnostics(state: &AppState, conversation_id: uuid::Uuid) {
+    const RECOMPUTE_MILLIS: u64 = 30_000;
+    const REPEAT_MILLIS: u64 = 5 * 60_000;
+    static LAST_COMPUTED: Mutex<Option<(uuid::Uuid, u64)>> = Mutex::new(None);
+    static LAST_LOGGED: Mutex<Option<(uuid::Uuid, String, u64)>> = Mutex::new(None);
+    let now = now_millis();
+    match LAST_COMPUTED.lock() {
+        Ok(mut guard) => {
+            if let Some((id, at)) = *guard
+                && id == conversation_id
+                && now.saturating_sub(at) < RECOMPUTE_MILLIS
+            {
+                return;
+            }
+            *guard = Some((conversation_id, now));
+        }
+        Err(_) => return,
+    }
+    let detail = detail_for_conversation(state, conversation_id);
+    if detail.is_empty() {
+        return;
+    }
+    let signature = detail_signature(&detail);
+    let previous = match LAST_LOGGED.lock() {
+        Ok(guard) => guard
+            .as_ref()
+            .map(|(id, last_signature, at)| (*id, last_signature.clone(), *at)),
+        Err(_) => return,
+    };
+    let should_log = match previous {
+        Some((id, last_signature, at)) => {
+            id != conversation_id
+                || last_signature != signature
+                || now.saturating_sub(at) >= REPEAT_MILLIS
+        }
+        None => true,
+    };
+    if should_log {
+        if let Ok(mut guard) = LAST_LOGGED.lock() {
+            *guard = Some((conversation_id, signature, now));
+        }
+        crate::delivery_log_append(&detail);
+    }
+}
+
 /// One-second tick from the open conversation: refresh the
 /// countdown on queued rows in place, clear it from rows that
 /// left the queue, and touch nothing when no row carries or
@@ -488,6 +626,7 @@ fn patch(app: &AppWindow, state: &AppState) {
         .ok()
         .and_then(|guard| *guard)
         .map_or_else(String::new, |conversation_id| {
+            log_diagnostics(state, conversation_id);
             label_for_conversation(state, conversation_id)
         });
     for row in 0..model.row_count() {

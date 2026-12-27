@@ -208,6 +208,10 @@ static WAS_FOREGROUND: AtomicBool = AtomicBool::new(false);
 /// Foreground / burst poll cadence: a mailbox deposit is
 /// seen within roughly this plus one parallel slot round.
 const FAST_POLL_MILLIS: u64 = 4_000;
+/// Housekeeping cadence while foregrounded: ack-tombstone
+/// retirement (the sender seeing its message delivered) must
+/// not wait out the one-minute background interval.
+const FOREGROUND_HOUSEKEEPING_MILLIS: u64 = 8_000;
 /// Extra7 anti-spin floor between poll-round starts. A
 /// round can finish instantly (no DHT client yet, no
 /// session peers, every slot read refused locally), and
@@ -1520,13 +1524,14 @@ fn start_poll(state: &Arc<AppState>, force: bool) {
                 // pull it forward to 15 s so a waiting
                 // ack/drain is not stuck behind the minute.
                 let now = now_millis();
+                let housekeeping_interval = if force || crate::android::app_in_foreground() {
+                    FOREGROUND_HOUSEKEEPING_MILLIS
+                } else {
+                    MAILBOX_POLL_INTERVAL_MILLIS
+                };
                 let housekeeping_due = now
                     .saturating_sub(LAST_HOUSEKEEPING_MILLIS.load(Ordering::SeqCst))
-                    >= if force {
-                        15_000
-                    } else {
-                        MAILBOX_POLL_INTERVAL_MILLIS
-                    };
+                    >= housekeeping_interval;
                 if housekeeping_due {
                     LAST_HOUSEKEEPING_MILLIS.store(now, Ordering::SeqCst);
                     housekeeping_bounded(&state, &dht).await;
@@ -1632,10 +1637,21 @@ pub(crate) fn mailbox_round_once(
 }
 
 fn mark_message_outcome(state: &AppState, message_id: Uuid, status: &str) {
-    if let Ok(Some(record)) = state.store.get_message(&message_id.to_string())
-        && record.status == "queued"
-    {
-        crate::set_message_status(state, &record, status);
+    if let Ok(Some(record)) = state.store.get_message(&message_id.to_string()) {
+        // A mailbox ack tombstone proves the recipient landed the
+        // message, so it retires both a queued row and a still-
+        // unconfirmed "sent" row to delivered. Expiry only ever
+        // fails rows that were still queued.
+        let should_mark = match status {
+            "delivered" => matches!(record.status.as_str(), "queued" | "sent"),
+            _ => record.status == "queued",
+        };
+        if should_mark {
+            crate::set_message_status(state, &record, status);
+            if let Some(state_arc) = state.arc_self() {
+                crate::refresh_delivery_status(&state_arc);
+            }
+        }
     }
 }
 

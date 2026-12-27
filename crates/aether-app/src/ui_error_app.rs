@@ -250,8 +250,14 @@ pub(crate) enum StringKey {
     ConnPeerOffline,
     #[cfg(test)]
     ConnOnline,
+    // Per-stage split keys: the inbox summary now shows plain
+    // words and the total; the stage strings stay as test-only
+    // parity pins for the strings.slint properties.
+    #[cfg(test)]
     Local,
+    #[cfg(test)]
     Mailbox,
+    #[cfg(test)]
     Relay,
     WaitingTitle,
     #[cfg(test)]
@@ -324,8 +330,11 @@ pub(crate) const fn localized(key: StringKey, bn: bool) -> &'static str {
         ),
         #[cfg(test)]
         StringKey::ConnOnline => ("● Online", "● অনলাইন"),
+        #[cfg(test)]
         StringKey::Local => ("{n} waiting on this device", "{n}টি এই ডিভাইসে অপেক্ষমাণ"),
+        #[cfg(test)]
         StringKey::Mailbox => ("{n} on Nostr relay mailbox", "{n}টি Nostr রিলে mailbox-এ"),
+        #[cfg(test)]
         StringKey::Relay => ("{n} waiting for peer relay", "{n}টি পিয়ার রিলের অপেক্ষায়"),
         StringKey::WaitingTitle => ("Waiting to send", "পাঠানোর অপেক্ষায়"),
         #[cfg(test)]
@@ -946,47 +955,23 @@ impl QueueCounts {
     }
 
     /// One-line summary, empty when nothing is waiting (the
-    /// surface hides rather than announcing zero).
+    /// surface hides rather than announcing zero). The inbox
+    /// shows plain words and the total; the per-stage split
+    /// (local / mailbox / relay) is a transport detail and is
+    /// not shown here.
     pub(crate) fn summary(&self, bn: bool) -> String {
         if self.total() == 0 {
             return String::new();
         }
-        let mut parts: Vec<String> = Vec::new();
-        if self.local > 0 {
-            parts.push(plural(
-                bn,
-                self.local,
-                localized(StringKey::Local, false),
-                localized(StringKey::Local, false),
-                localized(StringKey::Local, true),
-                localized(StringKey::Local, true),
-            ));
-        }
-        if self.mailbox > 0 {
-            parts.push(plural(
-                bn,
-                self.mailbox,
-                localized(StringKey::Mailbox, false),
-                localized(StringKey::Mailbox, false),
-                localized(StringKey::Mailbox, true),
-                localized(StringKey::Mailbox, true),
-            ));
-        }
-        if self.relay > 0 {
-            parts.push(plural(
-                bn,
-                self.relay,
-                localized(StringKey::Relay, false),
-                localized(StringKey::Relay, false),
-                localized(StringKey::Relay, true),
-                localized(StringKey::Relay, true),
-            ));
-        }
-        format!(
-            "{}: {}",
-            localized(StringKey::WaitingTitle, bn),
-            parts.join(" · ")
-        )
+        let count = plural(
+            bn,
+            self.total(),
+            "{n} message",
+            "{n} messages",
+            "{n}টি বার্তা",
+            "{n}টি বার্তা",
+        );
+        format!("{}: {count}", localized(StringKey::WaitingTitle, bn))
     }
 }
 
@@ -1345,14 +1330,15 @@ mod tests {
             mailbox: 1,
             relay: 3,
         };
-        assert_eq!(
-            counts.summary(false),
-            "Waiting to send: 2 waiting on this device · 1 on Nostr relay mailbox · 3 waiting for peer relay"
-        );
-        assert_eq!(
-            counts.summary(true),
-            "পাঠানোর অপেক্ষায়: ২টি এই ডিভাইসে অপেক্ষমাণ · ১টি Nostr রিলে mailbox-এ · ৩টি পিয়ার রিলের অপেক্ষায়"
-        );
+        assert_eq!(counts.summary(false), "Waiting to send: 6 messages");
+        assert_eq!(counts.summary(true), "পাঠানোর অপেক্ষায়: ৬টি বার্তা");
+        let one = QueueCounts {
+            local: 1,
+            mailbox: 0,
+            relay: 0,
+        };
+        assert_eq!(one.summary(false), "Waiting to send: 1 message");
+        assert_eq!(one.summary(true), "পাঠানোর অপেক্ষায়: ১টি বার্তা");
     }
 
     #[test]
