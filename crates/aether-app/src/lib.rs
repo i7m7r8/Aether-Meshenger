@@ -26833,7 +26833,7 @@ async fn handle_decrypted_envelope(
     match state.session.handle_envelope(peer_id, envelope) {
         Ok(handled) => {
             if let Some(typing) = handled.typing {
-                record_peer_typing(state, weak, &typing);
+                record_peer_typing(state, weak, peer_id, &typing);
                 return FrameOutcome::Handled;
             }
             if handled.edit.is_some() || handled.delete.is_some() {
@@ -27464,12 +27464,21 @@ const TYPING_INDICATOR_TTL: std::time::Duration = std::time::Duration::from_secs
 /// its own if the peer
 /// goes quiet without sending `typing: false` — a thread wakes
 /// after the TTL and re-syncs, which drops the stale entry.
-fn record_peer_typing(state: &Arc<AppState>, weak: &Weak<AppWindow>, typing: &TypingIndicator) {
+fn record_peer_typing(
+    state: &Arc<AppState>,
+    weak: &Weak<AppWindow>,
+    peer_id: &str,
+    typing: &TypingIndicator,
+) {
+    // Use the authenticated envelope sender, never the frame's
+    // self-reported peer id: a linked device's typing belongs to
+    // the sender that actually holds the session (the same rule
+    // the rich `typing_action` frame already follows).
     record_peer_typing_action(
         state,
         weak,
         typing.conversation_id,
-        &typing.peer_id,
+        peer_id,
         TypingAction::Typing,
         typing.typing,
     );
@@ -30214,7 +30223,7 @@ async fn node_task(
                                         typing,
                                     };
                                     tokio::time::timeout(
-                                        Duration::from_secs(2),
+                                        Duration::from_secs(4),
                                         state.session.send_typing_via_node(&node, addr, indicator),
                                     )
                                     .await
@@ -30239,12 +30248,14 @@ async fn node_task(
                                         return;
                                     };
                                     tokio::time::timeout(
-                                        Duration::from_secs(2),
-                                        state.session.send_custom_frame_via_node(
+                                        Duration::from_secs(4),
+                                        state.session.send_custom_frame_via_node_with(
                                             &node,
                                             addr,
                                             conversation_id,
                                             custom,
+                                            aether_p2p::ChannelPurpose::Messaging,
+                                            aether_p2p::DialIntent::User,
                                         ),
                                     )
                                     .await
@@ -30256,6 +30267,19 @@ async fn node_task(
                                     }
                                     Err(_) => {
                                         warn!("typing indicator send timed out");
+                                    }
+                                }
+                                if !matches!(&sent, Ok(Ok(()))) {
+                                    // Failed frame must not hold the
+                                    // 3 s throttle slot: release it so
+                                    // the next keystroke (or the active
+                                    // refresh) retries at once.
+                                    if let Ok(mut guard) = state.typing_sent.lock()
+                                        && guard.as_ref().is_some_and(|(conv, act, _, _)| {
+                                            *conv == conversation_id && *act == action
+                                        })
+                                    {
+                                        *guard = None;
                                     }
                                 }
                             });

@@ -93,6 +93,15 @@ const PUBLISH_TIMEOUT: Duration = Duration::from_secs(10);
 /// Extra wait for pending relays after an empty EOSE
 /// quorum before absence is claimed (degraded copies).
 const ABSENCE_GRACE: Duration = Duration::from_secs(2);
+/// Extra wait for sibling copies after at least one relay
+/// delivered events. A record stored on only a few relays
+/// (see the publish receipt's `stored_at`) must not wait
+/// out the whole lookup budget for EOSE quorum from relays
+/// that will never answer: the found copy is verified by
+/// the caller's inner envelope signature anyway, and a
+/// short grace still lets newer copies from faster relays
+/// join the highest-seq selection.
+const EVENT_GRACE: Duration = Duration::from_millis(1_200);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Writer ping cadence; reader treats 3 missed pongs
 /// (`READ_IDLE_TIMEOUT`) as a dead/half-open connection.
@@ -399,6 +408,23 @@ impl QueryOutcome {
 #[must_use]
 pub fn quorum(relay_count: usize) -> usize {
     relay_count / 2 + usize::from(relay_count > 0)
+}
+
+/// Pure query early-exit predicate: a quorum of EOSE answers
+/// is in (absence claimable, or enough corroboration), or
+/// events arrived and a quorum can no longer form (waiting
+/// for the rest only burns the caller's budget). A found
+/// record with quorum still reachable waits only the short
+/// [`EVENT_GRACE`] for sibling copies, never the full budget.
+fn query_should_finish(
+    events: usize,
+    eose_count: usize,
+    still_pending: usize,
+    needed: usize,
+) -> bool {
+    (events > 0 && eose_count >= needed)
+        || (eose_count >= needed && still_pending == 0)
+        || (events > 0 && eose_count + still_pending < needed)
 }
 
 /// Persistent multi-relay WSS pool with subscription
@@ -864,8 +890,22 @@ impl NostrPool {
         // give pending relays a short grace inside the
         // caller's deadline before claiming absence.
         let mut absence_grace_deadline: Option<tokio::time::Instant> = None;
+        // Found-event grace: once any relay delivered events, wait
+        // at most EVENT_GRACE for sibling copies instead of the
+        // full budget for an EOSE quorum that hanging relays may
+        // never give. A degraded publish (stored on one relay)
+        // otherwise timed out on every lookup even though the
+        // record was in hand, so deposits, identity records and
+        // address announces never reached the other device.
+        let mut events_grace_deadline: Option<tokio::time::Instant> = None;
         loop {
-            let wait_until = absence_grace_deadline.map_or(deadline, |grace| grace.min(deadline));
+            let mut wait_until = deadline;
+            if let Some(grace) = absence_grace_deadline {
+                wait_until = wait_until.min(grace);
+            }
+            if let Some(grace) = events_grace_deadline {
+                wait_until = wait_until.min(grace);
+            }
             let Ok(Some(result)) = tokio::time::timeout_at(wait_until, attempts.next()).await
             else {
                 break;
@@ -878,17 +918,19 @@ impl NostrPool {
                 }
             }
             let still_pending = self.relays.len() - resolved;
-            if !outcome.events.is_empty() && outcome.eose_count >= needed {
-                break;
+            if !outcome.events.is_empty() && events_grace_deadline.is_none() {
+                events_grace_deadline = Some(tokio::time::Instant::now() + EVENT_GRACE);
             }
-            if outcome.eose_count >= needed && still_pending == 0 {
+            if query_should_finish(
+                outcome.events.len(),
+                outcome.eose_count,
+                still_pending,
+                needed,
+            ) {
                 break;
             }
             if outcome.eose_count >= needed && absence_grace_deadline.is_none() {
                 absence_grace_deadline = Some(tokio::time::Instant::now() + ABSENCE_GRACE);
-            }
-            if !outcome.events.is_empty() && outcome.eose_count + still_pending < needed {
-                break;
             }
         }
         drop(attempts);
@@ -987,6 +1029,21 @@ mod tests {
         assert!(is_valid_relay_url("ws://127.0.0.1:7777"));
         assert!(!is_valid_relay_url("ws://relay.example.com"));
         assert!(!is_valid_relay_url("wss://user:pass@relay.example.com"));
+    }
+
+    #[test]
+    fn query_stops_waiting_for_found_events() {
+        // Found record on one degraded relay, quorum still
+        // reachable: the grace deadline (not the full budget)
+        // ends the wait.
+        assert!(!query_should_finish(1, 1, 7, 5));
+        // Found record, quorum impossible: stop at once.
+        assert!(query_should_finish(1, 0, 3, 5));
+        // Found record, quorum answered: stop at once.
+        assert!(query_should_finish(1, 5, 3, 5));
+        // Absence: only after quorum and every relay resolved.
+        assert!(!query_should_finish(0, 5, 3, 5));
+        assert!(query_should_finish(0, 5, 0, 5));
     }
 
     #[test]

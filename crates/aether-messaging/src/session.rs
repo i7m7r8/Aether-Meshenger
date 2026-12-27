@@ -3448,6 +3448,11 @@ impl MessagingSession {
     }
 
     /// Send a typing indicator to a peer over a live node.
+    /// Typing is live composer activity, so it dials with user
+    /// intent: a reconnect backoff armed by an earlier failed
+    /// background dial must not swallow "typing…" while both
+    /// devices are online. A pooled live connection is reused
+    /// as before.
     ///
     /// # Errors
     ///
@@ -3461,7 +3466,7 @@ impl MessagingSession {
         let peer_id = addr.id.to_string();
         let envelope = Envelope::for_typing(self.local_peer_id.clone(), typing);
         let bytes = self.encrypt_envelope_for_peer(&peer_id, &envelope)?;
-        node.send_to(addr, &bytes).await?;
+        node.send_to_user(addr, &bytes).await?;
         Ok(())
     }
 
