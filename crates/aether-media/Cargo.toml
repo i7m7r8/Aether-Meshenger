@@ -34,6 +34,9 @@ ed25519-dalek = { workspace = true }
 # `MessageKind` constructors (see INTEGRATION-media.md).
 aether-store = { path = "../aether-store" }
 tokio = { workspace = true }
+# Call connection state transitions (ICE / DTLS) logged so a
+# device call log shows where a call stopped.
+tracing = "0.1"
 webrtc = "0.21.4"
 rtc = "0.21.4"
 opus = "0.4"

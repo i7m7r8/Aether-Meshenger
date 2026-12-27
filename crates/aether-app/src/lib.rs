@@ -21697,6 +21697,13 @@ async fn setup_call_media(
         }
     }
     let ice = ice_config_from_settings(state);
+    info!(
+        "call media setup: stun={} turn={} relay_only={} prewarmed={}",
+        ice.stun_urls.len(),
+        ice.turn.is_configured(),
+        ice.use_relay_only(),
+        prewarmed.is_some()
+    );
     let (video, video_info) = video_config_from_settings(state);
     if let Ok(mut guard) = state.call_video.lock() {
         *guard = Some(video_info);
@@ -23249,6 +23256,11 @@ async fn answer_call_offer(
     } else {
         answer
     };
+    info!(
+        "answer built for {peer_id}: {} bytes, {} inline candidate(s)",
+        answer.sdp.len(),
+        answer.sdp.matches("a=candidate:").count()
+    );
     let Some(answer_bytes) = seal_signaling_bytes(state, addr, &CallSignaling::Answer(answer))
     else {
         warn!("could not seal call answer to {peer_id}: no session");
@@ -23269,7 +23281,7 @@ async fn answer_call_offer(
                 .to_string(),
         );
     };
-    if state
+    match state
         .send_envelope_async_outcome_with(
             addr,
             &answer_bytes,
@@ -23277,10 +23289,14 @@ async fn answer_call_offer(
             aether_p2p::DialIntent::User,
         )
         .await
-        != SendOutcome::Sent
     {
-        warn!("call answer to {peer_id} not delivered yet; retransmitting while connecting");
-        signaling_fallback_delivery(state, peer_id, &answer_bytes, true);
+        SendOutcome::Sent => info!("call answer delivered to {peer_id}"),
+        other => {
+            warn!(
+                "call answer to {peer_id} not delivered yet ({other:?}); retransmitting while connecting"
+            );
+            signaling_fallback_delivery(state, peer_id, &answer_bytes, true);
+        }
     }
     spawn_signaling_retransmit(state, addr.clone(), answer_bytes, false, None);
     diag_with(state, |diag| diag.answer_millis = Some(now_millis()));
@@ -23396,7 +23412,11 @@ async fn apply_call_answer(
             true
         }
         Err(e) => {
-            warn!("could not apply call answer: {e}");
+            warn!(
+                "could not apply call answer from {peer_id}: {e} ({} bytes, {} inline candidate(s))",
+                answer.sdp.len(),
+                answer.sdp.matches("a=candidate:").count()
+            );
             diag_with(state, |diag| {
                 diag.error = Some("could not apply the call answer".to_string());
             });
@@ -23505,6 +23525,7 @@ async fn apply_ice_candidate(state: &Arc<AppState>, peer_id: &str, json: &str) -
     };
     match handle_ice_candidate(&pc, json).await {
         Ok(()) => {
+            info!("ICE candidate from {peer_id} applied");
             diag_with(state, |diag| diag.note_remote_candidate(json, false));
             true
         }
@@ -24278,6 +24299,11 @@ async fn handle_call_signaling(
         // addresses of their choosing) or an answer into a
         // live call with someone else.
         CallSignaling::Answer(answer) => {
+            info!(
+                "call answer received from {peer_id}: {} bytes, {} inline candidate(s)",
+                answer.sdp.len(),
+                answer.sdp.matches("a=candidate:").count()
+            );
             // Call forking, first answer wins: claim the
             // fork atomically, cancel every other ringing
             // device, then apply this answer. A late

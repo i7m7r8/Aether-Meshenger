@@ -1190,6 +1190,7 @@ impl PeerConnectionEventHandler for CallEventHandler {
     }
 
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
+        tracing::info!("call ICE state: {state:?}");
         // slice6: transport axis from real ICE state.
         match state {
             RTCIceConnectionState::Connected | RTCIceConnectionState::Completed => {
@@ -1209,6 +1210,7 @@ impl PeerConnectionEventHandler for CallEventHandler {
     }
 
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        tracing::info!("call peer-connection state: {state:?}");
         // slice6: same axis from the PC state (DTLS death
         // shows here even when ICE still claims connected).
         match state {
@@ -1222,6 +1224,7 @@ impl PeerConnectionEventHandler for CallEventHandler {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
+        tracing::info!("remote media track received");
         struct PumpSlot(Arc<AtomicUsize>);
         impl Drop for PumpSlot {
             fn drop(&mut self) {

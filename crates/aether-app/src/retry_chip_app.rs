@@ -46,6 +46,7 @@
 //! queued it is a row scan and nothing else.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use slint::{ComponentHandle, Model, SharedString, Weak};
@@ -597,6 +598,30 @@ pub(crate) fn log_diagnostics(state: &AppState, conversation_id: uuid::Uuid) {
     }
 }
 
+/// Single-flight guard for the off-UI chip label worker (the
+/// next 1 s tick picks up anything that changed meanwhile).
+static LABEL_INFLIGHT: AtomicBool = AtomicBool::new(false);
+
+/// Paint `label` on every own queued row and clear stale
+/// labels from rows that left the queue. UI thread only.
+fn apply_label(app: &AppWindow, label: &str) {
+    let model = app.get_messages();
+    for row in 0..model.row_count() {
+        let Some(mut item) = model.row_data(row) else {
+            continue;
+        };
+        let wanted = if item.is_mine && item.status == "queued" {
+            label
+        } else {
+            ""
+        };
+        if item.retry_label != wanted {
+            item.retry_label = SharedString::from(wanted);
+            model.set_row_data(row, item);
+        }
+    }
+}
+
 /// One-second tick from the open conversation: refresh the
 /// countdown on queued rows in place, clear it from rows that
 /// left the queue, and touch nothing when no row carries or
@@ -608,11 +633,7 @@ fn patch(app: &AppWindow, state: &AppState) {
         let Some(item) = model.row_data(row) else {
             continue;
         };
-        if item.is_mine && item.status == "queued" {
-            needs_chip = true;
-            break;
-        }
-        if !item.retry_label.is_empty() {
+        if (item.is_mine && item.status == "queued") || !item.retry_label.is_empty() {
             needs_chip = true;
             break;
         }
@@ -620,29 +641,41 @@ fn patch(app: &AppWindow, state: &AppState) {
     if !needs_chip {
         return;
     }
-    let label = state
+    // ANR: building the label decrypts every stored message
+    // (`list_messages`) plus the planner / relay facts, and
+    // writing the diagnostics line touches the app log. On the
+    // UI thread this ran every second while a chat with a
+    // queued row was open and froze the screen for seconds at
+    // a time (the call screen sat behind the same freeze), so
+    // it runs on a worker (one at a time) and patches the rows
+    // back on the event loop: the chip may lag one tick, the
+    // UI never blocks on it.
+    let Some(conversation_id) = state
         .current_conversation
         .lock()
         .ok()
         .and_then(|guard| *guard)
-        .map_or_else(String::new, |conversation_id| {
-            log_diagnostics(state, conversation_id);
-            label_for_conversation(state, conversation_id)
-        });
-    for row in 0..model.row_count() {
-        let Some(mut item) = model.row_data(row) else {
-            continue;
-        };
-        let wanted = if item.is_mine && item.status == "queued" {
-            label.as_str()
-        } else {
-            ""
-        };
-        if item.retry_label != wanted {
-            item.retry_label = SharedString::from(wanted);
-            model.set_row_data(row, item);
-        }
+    else {
+        return;
+    };
+    if LABEL_INFLIGHT.swap(true, Ordering::AcqRel) {
+        return;
     }
+    let Some(state_arc) = state.arc_self() else {
+        LABEL_INFLIGHT.store(false, Ordering::Release);
+        return;
+    };
+    let weak = app.as_weak();
+    std::thread::spawn(move || {
+        log_diagnostics(&state_arc, conversation_id);
+        let label = label_for_conversation(&state_arc, conversation_id);
+        let _ = slint::invoke_from_event_loop(move || {
+            LABEL_INFLIGHT.store(false, Ordering::Release);
+            if let Some(app) = weak.upgrade() {
+                apply_label(&app, &label);
+            }
+        });
+    });
 }
 
 /// How long one Send now tap claims its conversation: long
