@@ -454,11 +454,11 @@ impl PresenceSnapshot {
             }?;
             let age_mins = now.saturating_sub(freshness.last_seen_millis()) / 60_000;
             let label = if age_mins == 0 {
-                tr(state, "active recently", "সম্প্রতি সক্রিয়").to_string()
+                tr(state, "Active now", "এখন সক্রিয়").to_string()
             } else if is_bn(state) {
                 format!("সম্প্রতি সক্রিয় · {age_mins} মিনিট আগে দেখা")
             } else {
-                format!("active recently · seen {age_mins}m ago")
+                format!("Active recently · seen {age_mins}m ago")
             };
             Some(PresenceBadge {
                 state: "offline",
