@@ -422,8 +422,7 @@ fn query_should_finish(
     still_pending: usize,
     needed: usize,
 ) -> bool {
-    (events > 0 && eose_count >= needed)
-        || (eose_count >= needed && still_pending == 0)
+    (eose_count >= needed && (events > 0 || still_pending == 0))
         || (events > 0 && eose_count + still_pending < needed)
 }
 

@@ -30260,6 +30260,7 @@ async fn node_task(
                                     )
                                     .await
                                 };
+                                let sent_ok = matches!(&sent, Ok(Ok(())));
                                 match sent {
                                     Ok(Ok(())) => {}
                                     Ok(Err(e)) => {
@@ -30269,7 +30270,7 @@ async fn node_task(
                                         warn!("typing indicator send timed out");
                                     }
                                 }
-                                if !matches!(&sent, Ok(Ok(()))) {
+                                if !sent_ok {
                                     // Failed frame must not hold the
                                     // 3 s throttle slot: release it so
                                     // the next keystroke (or the active
