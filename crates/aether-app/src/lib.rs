@@ -38934,34 +38934,49 @@ fn slice12_sync_call_platform(app: &AppWindow, state: &Arc<AppState>) {
             // repaints (re-draining any platform event
             // queued meanwhile).
             CallPlatformEvent::Answer { .. } => {
-                let state_for_work = state.clone();
-                let state_for_done = state.clone();
-                run_in_background(
-                    app.as_weak(),
-                    move || accept_pending_call(&state_for_work),
-                    move |app, accepted| {
-                        match accepted {
-                            Ok(true) => info!("slice12: answered from platform surface"),
-                            Ok(false) => warn!("slice12: platform answer with no ringing call"),
-                            Err(error) => warn!("slice12: platform answer failed: {error}"),
-                        }
-                        sync_call_ui(app, &state_for_done);
-                    },
-                );
+                if crate::app_lock_app::notification_action_blocked(state) {
+                    // The full-screen ringing surface is shown by
+                    // Telecom even behind the app PIN lock; an
+                    // answer there must not bypass the lock any
+                    // more than a shade action. Keep ringing and
+                    // put the action-less notice back.
+                    warn!("slice12: platform answer refused while screen lock is on");
+                    crate::push::repost_incoming_call_notification(state);
+                } else {
+                    let state_for_work = state.clone();
+                    let state_for_done = state.clone();
+                    run_in_background(
+                        app.as_weak(),
+                        move || accept_pending_call(&state_for_work),
+                        move |app, accepted| {
+                            match accepted {
+                                Ok(true) => info!("slice12: answered from platform surface"),
+                                Ok(false) => warn!("slice12: platform answer with no ringing call"),
+                                Err(error) => warn!("slice12: platform answer failed: {error}"),
+                            }
+                            sync_call_ui(app, &state_for_done);
+                        },
+                    );
+                }
             }
             CallPlatformEvent::Decline { .. } => {
-                let state_for_work = state.clone();
-                let state_for_done = state.clone();
-                run_in_background(
-                    app.as_weak(),
-                    move || decline_pending_call(&state_for_work),
-                    move |app, declined| {
-                        if declined {
-                            info!("slice12: declined from platform surface");
-                        }
-                        sync_call_ui(app, &state_for_done);
-                    },
-                );
+                if crate::app_lock_app::notification_action_blocked(state) {
+                    warn!("slice12: platform decline refused while screen lock is on");
+                    crate::push::repost_incoming_call_notification(state);
+                } else {
+                    let state_for_work = state.clone();
+                    let state_for_done = state.clone();
+                    run_in_background(
+                        app.as_weak(),
+                        move || decline_pending_call(&state_for_work),
+                        move |app, declined| {
+                            if declined {
+                                info!("slice12: declined from platform surface");
+                            }
+                            sync_call_ui(app, &state_for_done);
+                        },
+                    );
+                }
             }
             CallPlatformEvent::Hangup { .. } => {
                 // Same UI-thread rule as on_end_call.

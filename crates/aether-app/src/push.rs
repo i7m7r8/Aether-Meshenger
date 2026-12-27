@@ -2422,8 +2422,7 @@ pub fn sync_incoming_call_notification(state: &Arc<AppState>) {
 /// was just refused by the screen lock: the action-less
 /// "unlock first" form must replace the actionable one the
 /// user tapped, not wait for a gate change).
-#[cfg(target_os = "android")]
-fn repost_incoming_call_notification(state: &Arc<AppState>) {
+pub(crate) fn repost_incoming_call_notification(state: &Arc<AppState>) {
     if let Ok(mut posted) = INCOMING_CALL_POSTED.lock() {
         *posted = None;
     }

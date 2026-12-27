@@ -381,6 +381,8 @@ public class AetherConnectionService extends ConnectionService {
     static final class AetherConnection extends Connection {
         private final String callId;
         private final Context appContext;
+        private volatile String callerLabel = "";
+        private volatile boolean videoCall;
 
         AetherConnection(String callId, Context appContext) {
             this.callId = callId;
@@ -389,8 +391,10 @@ public class AetherConnectionService extends ConnectionService {
 
         void applySnapshot(int state, boolean video, String label) {
             if (label != null && !label.isEmpty()) {
+                callerLabel = label;
                 setCallerDisplayName(label, TelecomManager.PRESENTATION_ALLOWED);
             }
+            videoCall = video;
             setVideoState(video
                     ? VideoProfile.STATE_BIDIRECTIONAL : VideoProfile.STATE_AUDIO_ONLY);
             switch (state) {
@@ -464,21 +468,32 @@ public class AetherConnectionService extends ConnectionService {
 
         @Override
         public void onShowIncomingCallUi() {
-            // Self-managed: our own incoming-call surface is
-            // the UI. Bring the app forward so the ringing
-            // screen (already posted by Rust) is what shows.
+            // Self-managed: Android asks us for the incoming UI
+            // when a call rings in the background. Open the
+            // dedicated full-screen ringing surface directly
+            // (over the keyguard, screen on). The notification
+            // full-screen intent needs the Android 14+ grant;
+            // this callback is the system call path and works
+            // without it, so a ringing call is never ringtone
+            // only.
             try {
                 Context context = appContext;
                 if (context == null) {
                     return;
                 }
-                Intent launch = context.getPackageManager()
-                        .getLaunchIntentForPackage(context.getPackageName());
-                if (launch != null) {
-                    launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
-                            | Intent.FLAG_ACTIVITY_SINGLE_TOP);
-                    context.startActivity(launch);
-                }
+                Intent ui = new Intent(context, IncomingCallActivity.class);
+                ui.putExtra(AetherConnectionService.EXTRA_CALL_ID, callId);
+                ui.putExtra(PushNotifications.EXTRA_CALL_TITLE, callerLabel);
+                ui.putExtra(PushNotifications.EXTRA_CALL_BODY,
+                        videoCall ? "Incoming video call" : "Incoming audio call");
+                ui.putExtra(PushNotifications.EXTRA_VIDEO, videoCall);
+                ui.putExtra(PushNotifications.EXTRA_CALL_ALLOW_ACTIONS, true);
+                ui.setData(Uri.parse("aether://incoming-call/telecom/"
+                        + Uri.encode(callId)));
+                ui.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                        | Intent.FLAG_ACTIVITY_SINGLE_TOP
+                        | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                context.startActivity(ui);
             } catch (Exception e) {
                 Log.w(TAG, "showing incoming call UI failed", e);
             }

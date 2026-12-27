@@ -2852,6 +2852,13 @@ fn ingest(
             runtime.spawn(async move {
                 let handled = crate::handle_call_signaling(&state, &peer_id, signal).await;
                 info!("dht mailbox call-signal from {peer_owned} handled={handled}");
+                // A ring from a DHT deposit must reach the same
+                // surfaces as a live offer: repaint/incoming
+                // screen and the Telecom snapshot that opens
+                // the full-screen ringing UI in the background.
+                if handled && let Some(weak) = crate::app_weak() {
+                    crate::schedule_ui_refresh(&state, &weak, crate::ui_refresh::CALL);
+                }
             });
             IngestOutcome::Landed
         }

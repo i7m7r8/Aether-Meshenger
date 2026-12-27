@@ -147,6 +147,12 @@ public class IncomingCallActivity extends Activity {
                 && intent.getBooleanExtra(PushNotifications.EXTRA_VIDEO, false);
         boolean allowActions = intent != null && intent.getBooleanExtra(
                 PushNotifications.EXTRA_CALL_ALLOW_ACTIONS, false);
+        // Telecom's onShowIncomingCallUi path carries the
+        // connection's call id instead of peer/group ids:
+        // Answer / Decline are reported back to Rust as
+        // platform call events for that exact call.
+        String telecomCallId = intent == null
+                ? "" : nullToEmpty(intent.getStringExtra(AetherConnectionService.EXTRA_CALL_ID));
         String answerLabel = intent == null ? null
                 : intent.getStringExtra(PushNotifications.EXTRA_CALL_ANSWER_LABEL);
         String declineLabel = intent == null ? null
@@ -207,15 +213,23 @@ public class IncomingCallActivity extends Activity {
         if (allowActions) {
             Button decline = callButton(declineLabel, Color.rgb(198, 40, 40));
             decline.setOnClickListener(view -> {
-                sendCallAction(NotificationActionReceiver.ACTION_DECLINE_CALL,
-                        peerId, groupId, video);
+                if (!telecomCallId.isEmpty()) {
+                    CallPlatform.emit("decline", telecomCallId);
+                } else {
+                    sendCallAction(NotificationActionReceiver.ACTION_DECLINE_CALL,
+                            peerId, groupId, video);
+                }
                 finish();
             });
             buttons.addView(decline, buttonParams());
             Button answer = callButton(answerLabel, Color.rgb(27, 140, 60));
             answer.setOnClickListener(view -> {
-                sendCallAction(NotificationActionReceiver.ACTION_ANSWER_CALL,
-                        peerId, groupId, video);
+                if (!telecomCallId.isEmpty()) {
+                    CallPlatform.emit("answer", telecomCallId);
+                } else {
+                    sendCallAction(NotificationActionReceiver.ACTION_ANSWER_CALL,
+                            peerId, groupId, video);
+                }
                 // Answered: bring the app forward so the user
                 // lands on the call screen. On a locked
                 // keyguard Android keeps the main activity
