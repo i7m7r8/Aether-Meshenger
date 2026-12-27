@@ -1,5 +1,7 @@
 name: apply-call-ui-freeze
 on: workflow_dispatch
+permissions:
+  contents: write
 jobs:
   apply:
     runs-on: ubuntu-latest
