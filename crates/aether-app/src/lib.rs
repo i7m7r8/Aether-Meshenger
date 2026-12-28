@@ -41,6 +41,7 @@ use aether_media::ChannelScreenCapture;
 use aether_media::webrtc::create_peer_connection;
 use aether_media::webrtc::{
     DEFAULT_STUN_URLS,
+    DEFAULT_TURN_URL,
     add_audio_track,
     add_video_track,
     create_answer,
@@ -45391,6 +45392,9 @@ fn save_settings(state: &AppState, form: &SettingsForm<'_>) -> anyhow::Result<()
         // Saving Settings is an explicit peer-relay choice;
         // the default-on migration must never flip it back.
         peer_relay_defaults_migrated: true,
+        // Saving Settings is an explicit TURN choice; the
+        // default-on migration must never flip it back.
+        turn_default_migrated: true,
         last_backup_at_millis: state
             .extra_settings
             .lock()
@@ -47229,8 +47233,10 @@ mod tests {
     #[expect(clippy::too_many_lines)] // one scenario; splitting scatters the assertions
     fn default_path_contacts_no_central_server() {
         // 1. The default configs carry no central server: public
-        // STUN on (discovery only), relay off, no TURN — and DHT
-        // on (the distributed discovery network, not a server).
+        // STUN on (discovery only), relay off — and DHT on (the
+        // distributed discovery network, not a server). A default
+        // public TURN relay (metered.ca openrelay) IS preconfigured
+        // so calls connect across CGNAT/symmetric NAT out of the box.
         let ice = IceConfig::default();
         assert_eq!(
             ice.stun_urls,
@@ -47241,9 +47247,10 @@ mod tests {
             "default ICE config must name exactly the default public STUN servers"
         );
         assert!(
-            !ice.turn.is_configured(),
-            "default ICE config must not name a TURN server"
+            ice.turn.is_configured(),
+            "default ICE config must name the default public TURN relay"
         );
+        assert_eq!(ice.turn.url, DEFAULT_TURN_URL,);
         let extra = ExtraSettings::default();
         assert!(extra.use_stun, "STUN must be on by default");
         assert!(extra.use_dht, "Nostr relay discovery must be on by default");
@@ -47259,9 +47266,8 @@ mod tests {
             "the n0 relay must be off by default"
         );
         assert_eq!(
-            settings.turn_url.len(),
-            0,
-            "no TURN URL by default, got {:?}",
+            settings.turn_url, DEFAULT_TURN_URL,
+            "default TURN URL must be the preconfigured public relay, got {:?}",
             settings.turn_url
         );
         // 2. The ICE config the app actually builds from default
@@ -47277,7 +47283,7 @@ mod tests {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
         );
-        assert!(!ice.turn.is_configured());
+        assert!(ice.turn.is_configured());
         // 3. The endpoint inventory of the default path names
         // exactly the nine DHT bootstrap routers plus the
         // runtime entries — and no central server — and each
