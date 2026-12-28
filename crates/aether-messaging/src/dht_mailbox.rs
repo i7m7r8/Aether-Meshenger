@@ -694,6 +694,7 @@ impl std::fmt::Debug for MailboxOutboxEntry {
             )
             .field("kind", &self.kind)
             .field("media", &self.media)
+            .field("session_hash", &self.session_hash)
             .finish()
     }
 }
