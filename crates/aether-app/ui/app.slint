@@ -9013,7 +9013,6 @@ export component AppWindow inherits Window {
                             padding-top: is-android ? 52px : 24px;
                             padding-bottom: is-android ? 36px : 24px;
                             spacing: 16px;
-                            alignment: center;
                             HorizontalLayout {
                                 alignment: center;
                                 Rectangle {
@@ -9064,13 +9063,17 @@ export component AppWindow inherits Window {
                                 wrap: word-wrap;
                                 horizontal-alignment: center;
                             }
+                            // Push the answer/decline row to the
+                            // bottom, Signal-style (Spacer weight 1).
+                            Rectangle { height: 1px; vertical-stretch: 1; }
                             HorizontalLayout {
-                                spacing: 48px;
                                 alignment: center;
+                                spacing: 0px;
                                 CallButton {
                                     icon: "phone-down"; label: S.decline; kind: "end"; size: 76px;
                                     clicked => { call-video-swapped = false; root.decline-call(); }
                                 }
+                                Rectangle { horizontal-stretch: 1; }
                                 CallButton {
                                     icon: "phone"; label: S.accept; kind: "accept"; size: 76px;
                                     clicked => { call-video-swapped = false; root.accept-call(); }
