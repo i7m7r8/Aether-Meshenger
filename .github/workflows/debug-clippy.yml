@@ -1,0 +1,27 @@
+name: debug-clippy
+on:
+  workflow_dispatch:
+jobs:
+  clippy:
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: -D warnings
+      SLINT_COMPILER_DENY_WARNINGS: '1'
+    steps:
+      - uses: actions/checkout@v7
+      - run: sh tools/decode-assets.sh
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: install system deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libfontconfig1-dev libwayland-dev libxkbcommon-dev libasound2-dev libudev-dev libssl-dev pkg-config
+      - name: run clippy
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee /tmp/clippy.out
+          echo "---EXIT--- ${PIPESTATUS[0]}"
+          echo "=== ERRORS ==="
+          grep -nE "error(\[|:)" /tmp/clippy.out | head -50
