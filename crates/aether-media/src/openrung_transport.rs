@@ -70,7 +70,14 @@ fn build_config(relay: &OpenRungRelay) -> Result<String, String> {
         return Err("relay uuid is empty".into());
     }
     let sni = if relay.sni.trim().is_empty() {
-        relay.host.clone()
+        if relay.host.trim().is_empty()
+            || relay.host.contains(':')
+            || relay.host.chars().all(|c| c.is_ascii_digit() || c == '.')
+        {
+            crate::openrung::DEFAULT_OPENRUNG_SNI.to_string()
+        } else {
+            relay.host.clone()
+        }
     } else {
         relay.sni.clone()
     };
