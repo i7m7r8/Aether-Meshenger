@@ -38,10 +38,11 @@ use aether_crypto::{
 #[cfg(target_os = "android")]
 use aether_media::ChannelScreenCapture;
 #[cfg(test)]
+use aether_media::webrtc::DEFAULT_TURN_URL;
+#[cfg(test)]
 use aether_media::webrtc::create_peer_connection;
 use aether_media::webrtc::{
     DEFAULT_STUN_URLS,
-    DEFAULT_TURN_URL,
     add_audio_track,
     add_video_track,
     create_answer,
