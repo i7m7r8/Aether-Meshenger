@@ -15,6 +15,18 @@
 
 use crate::tunnel::{ProxyLink, ProxyProtocol, TunnelError};
 
+/// Default camouflage SNI used by OpenRung relays when none is
+/// configured. Matches the relay's `-server-name` default.
+pub const DEFAULT_OPENRUNG_SNI: &str = "www.cloudflare.com";
+
+/// Known camouflage SNIs shipped by OpenRung relays. A client may
+/// use any of these (or a custom value) as the TLS ClientHello SNI;
+/// the relay must be configured with the same `server_name`.
+pub const OPENRUNG_PRESET_SNIS: &[&str] = &[
+    "www.cloudflare.com",
+    "www.example.com",
+];
+
 /// One OpenRung relay candidate returned by the broker.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenRungRelay {
@@ -55,7 +67,14 @@ impl OpenRungRelay {
             return Err(TunnelError::InvalidLink("relay uuid is empty".into()));
         }
         let sni = if self.sni.trim().is_empty() {
-            self.host.clone()
+            if self.host.trim().is_empty()
+                || self.host.contains(':')
+                || self.host.chars().all(|c| c.is_ascii_digit() || c == '.')
+            {
+                DEFAULT_OPENRUNG_SNI.to_string()
+            } else {
+                self.host.clone()
+            }
         } else {
             self.sni.clone()
         };
@@ -159,7 +178,10 @@ impl OpenRungBrokerClient for HttpBrokerClient {
                 host: r.public_host,
                 port: r.public_port,
                 uuid: r.client_id,
-                sni: r.server_name.unwrap_or_default(),
+                sni: r
+                    .server_name
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| DEFAULT_OPENRUNG_SNI.to_string()),
                 name: r.label,
                 alpn: r.alpn,
                 reality_public_key: r.reality_public_key,
