@@ -64,16 +64,37 @@ impl CandidateCounts {
 /// Extract the `typ <kind>` token from a candidate JSON
 /// string (`{"candidate":"candidate:… typ srflx …"}`).
 /// Returns only the kind word; addresses are discarded.
+///
+/// The candidate string is parsed even when it is the last
+/// token before the closing quote/comma of a minified JSON
+/// object, so a trailing `"` or `,` cannot turn a real
+/// candidate type into `unknown`.
 #[must_use]
 pub fn candidate_kind(json: &str) -> &str {
-    let mut words = json.split_whitespace();
-    while let Some(word) = words.next() {
-        if word == "typ" {
-            return match words.next() {
-                Some(kind) => kind.trim_matches(|c: char| !c.is_ascii_alphabetic()),
-                None => "unknown",
-            };
+    let mut search = 0;
+    while let Some(rel) = json[search..].find("typ") {
+        let idx = search + rel;
+        // Word boundary before `typ`.
+        let prev_ok = idx == 0
+            || !json.as_bytes()[idx - 1].is_ascii_alphanumeric()
+                && json.as_bytes()[idx - 1] != b'_';
+        // `typ` must be followed by a space and the kind word.
+        let space_ok = idx + 3 < json.len() && json.as_bytes()[idx + 3] == b' ';
+        if prev_ok && space_ok {
+            let mut after = idx + 4;
+            if after < json.len() && json.as_bytes()[after] == b' ' {
+                after += 1;
+            }
+            if after < json.len() {
+                let end = json[after..]
+                    .find(|c: char| !c.is_ascii_alphabetic())
+                    .map_or(json.len(), |n| after + n);
+                if after < end {
+                    return &json[after..end];
+                }
+            }
         }
+        search = idx + 3;
     }
     "unknown"
 }
