@@ -111,9 +111,6 @@ pub mod group_mix;
 pub mod mesh_budget;
 pub mod metadata_strip;
 pub mod metadata_strip_stream;
-pub mod openrung;
-pub mod openrung_transport;
-pub use openrung::{DEFAULT_OPENRUNG_SNI, OPENRUNG_PRESET_SNIS};
 pub mod pipeline;
 pub mod player;
 pub mod relay_tree;
@@ -169,7 +166,7 @@ pub use android_camera::AndroidCamera;
 #[cfg(target_os = "android")]
 pub use android_vp8::{
     DecodedFrame, EncodedFrame, VP8_CLOCK_RATE, VP8_PAYLOAD_TYPE, VP8_RTP_MTU, Vp8Decoder,
-    Vp8Encoder, Vp8Error, Vp8FrameAssembler, max_supported_resolution,
+    Vp8Encoder, Vp8FrameAssembler, max_supported_resolution,
     parse_vp8_keyframe_dimensions, vp8_encoder_supported,
 };
 pub use audio::{

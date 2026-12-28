@@ -58,11 +58,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1"
 # Trojan password digest (SHA-224) and VLESS UUID bytes.
 sha2 = { workspace = true }
-# Broker HTTP client for the OpenRung relay directory (openrung.rs):
-# fetches and parses the signed relay list. rustls backend, no system OpenSSL.
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "blocking"] }
-# Pure-Rust Xray engine for the OpenRung VLESS+REALITY+Vision transport.
-xray-rs = "3.5.1"
 # Base64 encoding/decoding for pinned certificate in ProxyLink.
 base64 = "0.22"
 
