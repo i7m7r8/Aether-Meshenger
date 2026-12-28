@@ -14,14 +14,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
       - name: install system deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfontconfig1-dev libwayland-dev libxkbcommon-dev libasound2-dev libudev-dev libssl-dev pkg-config
+          sudo apt-get install -y libfontconfig1-dev libfreetype6-dev pkg-config libopus-dev libclang-dev libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libasound2-dev libv4l-dev libgbm-dev
       - name: run clippy
         run: |
-          cargo clippy --workspace --all-targets -- -D warnings 2>&1 | tee /tmp/clippy.out
-          echo "---EXIT--- ${PIPESTATUS[0]}"
-          echo "=== ERRORS ==="
-          grep -nE "error(\[|:)" /tmp/clippy.out | head -50
+          set +e
+          cargo clippy -q --workspace --all-targets -- -D warnings > /tmp/clippy.out 2>&1
+          EC=$?
+          echo "EXIT_CODE=$EC"
+          if [ $EC -ne 0 ]; then
+            echo "=== ERROR LINES ==="
+            grep -nE "error" /tmp/clippy.out | head -40
+            echo "=== TAIL ==="
+            tail -30 /tmp/clippy.out
+          else
+            echo "CLIPPY OK"
+          fi
+          exit $EC
