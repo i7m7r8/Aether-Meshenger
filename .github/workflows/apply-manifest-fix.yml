@@ -1,0 +1,20 @@
+name: apply-manifest-fix
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout e6579fb -- tools/feature-guard-manifest.tsv
+          python3 tools/update_feature_guard_manifest.py --write
+          git add -A
+          git commit -m "Restore and regenerate feature-guard manifest" || echo "nothing to commit"
+          git push origin HEAD:main
