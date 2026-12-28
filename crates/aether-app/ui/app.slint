@@ -10395,7 +10395,7 @@ export component AppWindow inherits Window {
                                 clicked => { if (is-narrow) { current-chat = ""; } current-page = "chats"; chats-error = ""; root.back-to-chats(); }
                             }
                         }
-                        Text { text: S.settings; font-size: 24px * Theme.font-scale; font-weight: 700; color: col-text; vertical-alignment: center; }
+                        Text { text: S.settings; font-size: 20px * Theme.font-scale; font-weight: 600; color: col-text; vertical-alignment: center; }
                     }
                     // Profile hero (Signal settings top): own identity
                     // at a glance, tap opens the own-profile overlay.
@@ -10438,7 +10438,7 @@ export component AppWindow inherits Window {
                         ]: Rectangle {
                             height: 56px * Theme.layout-scale;
                             HorizontalLayout {
-                                spacing: 18px; cross-axis-alignment: center;
+                                spacing: 24px; cross-axis-alignment: center;
                                 Icon { name: row.icon; size: 24px; tint: col-text2; }
                                 Text { text: row.label; font-size: 16px * Theme.font-scale; color: col-text; vertical-alignment: center; horizontal-stretch: 1; min-width: 0px; overflow: elide; }
                                 Icon { name: "forward-arrow"; size: 16px; tint: col-muted; }
