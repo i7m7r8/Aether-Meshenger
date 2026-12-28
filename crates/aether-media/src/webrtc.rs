@@ -73,6 +73,16 @@ pub const DEFAULT_STUN_URLS: [&str; 3] = [
     "stun:stun1.l.google.com:19302",
 ];
 
+/// Default public TURN server (metered.ca openrelay) so calls
+/// can cross CGNAT / symmetric NAT out of the box without the
+/// user configuring their own relay. Credentials are public and
+/// rate-limited; replace for production privacy.
+pub const DEFAULT_TURN_URL: &str = "turn:openrelay.metered.ca:80";
+/// Default TURN username for [`DEFAULT_TURN_URL`].
+pub const DEFAULT_TURN_USERNAME: &str = "openrelayproject";
+/// Default TURN credential for [`DEFAULT_TURN_URL`].
+pub const DEFAULT_TURN_CREDENTIAL: &str = "openrelayproject";
+
 /// A user-configured TURN server (relay). All three fields come
 /// from the encrypted settings store; an empty URL means "no
 /// TURN configured" and is never sent anywhere.
@@ -120,7 +130,11 @@ impl Default for IceConfig {
     fn default() -> Self {
         Self {
             stun_urls: DEFAULT_STUN_URLS.iter().map(ToString::to_string).collect(),
-            turn: TurnConfig::default(),
+            turn: TurnConfig {
+                url: DEFAULT_TURN_URL.to_string(),
+                username: DEFAULT_TURN_USERNAME.to_string(),
+                credential: DEFAULT_TURN_CREDENTIAL.into(),
+            },
             relay_only: false,
         }
     }
@@ -4033,9 +4047,10 @@ mod tests {
 
     #[test]
     fn ice_config_defaults_to_public_stun() {
-        // Production default: public STUN (two providers) so
-        // calls gather srflx candidates and cross NAT with no
-        // setup. No TURN, not relay-only.
+        // Production default: public STUN (two providers) plus a
+        // preconfigured public TURN (metered.ca openrelay) so
+        // calls gather srflx candidates and cross CGNAT with no
+        // setup. Not relay-only.
         let config = IceConfig::default();
         assert_eq!(
             config.stun_urls,
@@ -4044,10 +4059,10 @@ mod tests {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
         );
-        assert!(!config.turn.is_configured());
+        assert!(config.turn.is_configured());
         assert!(!config.use_relay_only());
         let servers = config.ice_servers();
-        assert_eq!(servers.len(), DEFAULT_STUN_URLS.len());
+        assert_eq!(servers.len(), DEFAULT_STUN_URLS.len() + 1);
         for (server, url) in servers.iter().zip(DEFAULT_STUN_URLS) {
             assert_eq!(server.urls, vec![url.to_string()]);
             assert_eq!(server.username, "");
@@ -4068,7 +4083,7 @@ mod tests {
         let config = IceConfig::with_opt_in_stun();
         assert_eq!(config, IceConfig::default());
         assert_eq!(config.stun_urls[0], OPT_IN_STUN_URL);
-        assert!(!config.turn.is_configured());
+        assert!(config.turn.is_configured());
         assert!(!config.use_relay_only());
     }
 

@@ -1643,6 +1643,14 @@ pub struct ExtraSettings {
     /// [`load_extra_settings`]); once set, explicit opt-outs stick.
     #[serde(default)]
     pub peer_relay_defaults_migrated: bool,
+    /// One-time TURN-defaults migration marker (see
+    /// [`load_extra_settings`]); when unset, an install saved
+    /// before a default TURN server existed gets the public
+    /// relay (metered.ca openrelay) written into its settings
+    /// once. After that, an explicit empty TURN URL (user
+    /// opted out) is respected exactly.
+    #[serde(default)]
+    pub turn_default_migrated: bool,
     /// When the last encrypted backup was exported (millis),
     /// 0 = never. Shown Signal-style under Backup & security.
     #[serde(default)]
@@ -3800,6 +3808,7 @@ impl Default for ExtraSettings {
             peer_relay_volunteer: true,
             use_peer_help: true,
             peer_relay_defaults_migrated: true,
+            turn_default_migrated: true,
             last_backup_at_millis: 0,
             last_backup_bytes: 0,
             last_drill_at_millis: 0,
@@ -3970,6 +3979,24 @@ pub fn load_extra_settings(store: &Store, data_dir: &Path) -> anyhow::Result<Ext
         settings.use_exit_node = true;
         settings.mesh_exit_defaults_migrated = true;
     }
+    // TURN-defaults migration: a settings file saved before a
+    // default TURN server existed has no turn_* values (or empty
+    // ones carried by the old "off by default" policy). Write the
+    // public relay into the encrypted store once so calls cross
+    // CGNAT out of the box; the marker keeps a later explicit empty
+    // URL (opt-out) from being overwritten.
+    let pre_turn_default_file = !settings.turn_default_migrated;
+    if pre_turn_default_file {
+        if let Ok(mut stored) = store.settings() {
+            if stored.turn_url.trim().is_empty() {
+                stored.turn_url = "turn:openrelay.metered.ca:80".to_string();
+                stored.turn_username = "openrelayproject".to_string();
+                stored.turn_credential = "openrelayproject".into();
+                let _ = store.put_settings(&stored);
+            }
+        }
+        settings.turn_default_migrated = true;
+    }
     // slice15 R4 legacy-choice migration, independently per
     // marker: a key absent from a stored file means that
     // value predates markers and was what the user was
@@ -4010,6 +4037,7 @@ pub fn load_extra_settings(store: &Store, data_dir: &Path) -> anyhow::Result<Ext
         || pre_stun_default_file
         || pre_peer_relay_file
         || pre_mesh_exit_file
+        || pre_turn_default_file
         || pre_seed_marker_file
         || seed_changed
         || legacy
@@ -46855,6 +46883,7 @@ mod tests {
             peer_relay_volunteer: true,
             use_peer_help: true,
             peer_relay_defaults_migrated: true,
+            turn_default_migrated: true,
             last_backup_at_millis: 123,
             last_backup_bytes: 456,
             last_drill_at_millis: 789,

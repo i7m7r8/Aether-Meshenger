@@ -570,9 +570,9 @@ impl Default for SettingsRecord {
         Self {
             display_name: String::new(),
             use_n0_relay: false,
-            turn_url: String::new(),
-            turn_username: String::new(),
-            turn_credential: SecretString::default(),
+            turn_url: "turn:openrelay.metered.ca:80".to_string(),
+            turn_username: "openrelayproject".to_string(),
+            turn_credential: "openrelayproject".into(),
             turn_relay_only: false,
             read_receipts: true,
             typing_indicators: true,
