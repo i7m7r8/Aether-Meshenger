@@ -63,7 +63,7 @@
 //! and the app can show the warning instead of pretending the
 //! leg works.
 
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -93,10 +93,34 @@ use crate::audio::{
 use crate::audio_quality::{
     EchoSuppressor, JitterBuffer, JitterStats, Playout, apply_gain_ramp, clamp_gain,
 };
+#[cfg(target_os = "android")]
+use crate::capture::create_camera_back;
 use crate::capture::{
     CaptureError, ScreenCapture, ScreenCaptureAdapter, VideoCapture, create_camera,
     create_screen_capture,
 };
+
+/// Camera selector for the back lens on Android (index 0 is the
+/// front camera there; higher indices select by raw id, and the
+/// back camera needs its own constructor). Never used on desktop.
+#[cfg(target_os = "android")]
+const CAMERA_BACK_INDEX: u32 = u32::MAX;
+
+/// Next camera selector for a device with `count` cameras. One
+/// camera (or none) keeps the current choice; otherwise wrap.
+#[cfg(not(target_os = "android"))]
+#[must_use]
+fn next_camera_index(current: u32, count: usize) -> u32 {
+    if count <= 1 {
+        return current;
+    }
+    let count = u32::try_from(count).unwrap_or(u32::MAX);
+    if current >= count {
+        0
+    } else {
+        (current + 1) % count
+    }
+}
 use crate::group_mix::{AudioMixer, TileStore, rms_level};
 use crate::relay_tree::{tag_payload, untag_payload};
 use crate::rtp_pacer::{inter_packet_delay, pacing_rate_bps};
@@ -376,6 +400,11 @@ pub struct MediaPipeline {
     /// muting never stops the mic being drained.
     mute_lock: std::sync::Mutex<()>,
     camera_off: Arc<AtomicBool>,
+    /// Selected camera for the video loop: 0 = default/front on
+    /// Android, [`CAMERA_BACK_INDEX`] = back on Android, a
+    /// listed camera index on desktop. Changed live by
+    /// [`Self::switch_camera`]; the loop reopens the source.
+    camera_index: AtomicU32,
     // slice6: full media gate (connected ∧ active ∧ ¬hold
     /// ∧ transport Live), computed by the call core and
     /// pushed here; capture loops send nothing while shut,
@@ -656,6 +685,7 @@ impl MediaPipeline {
             muted: Arc::new(AtomicBool::new(false)),
             mute_lock: std::sync::Mutex::new(()),
             camera_off: Arc::new(AtomicBool::new(false)),
+            camera_index: AtomicU32::new(0),
             // slice6-falsify-fix: gate starts SHUT. The old
             // default-open let capture send from pipeline
             // birth until the first poll pushed a verdict
@@ -796,6 +826,9 @@ impl MediaPipeline {
         pipeline
             .media_gate_open
             .store(media_gate_open, Ordering::Release);
+        pipeline
+            .camera_index
+            .store(config.camera_index, Ordering::Release);
         if let Ok(mut guard) = pipeline.voice_processing.lock() {
             *guard = config.voice_processing; // slice7:
         }
@@ -1031,6 +1064,30 @@ impl MediaPipeline {
         self.camera_off.load(Ordering::Acquire)
     }
 
+    /// The camera selector the video loop is using.
+    #[must_use]
+    pub fn current_camera_index(&self) -> u32 {
+        self.camera_index.load(Ordering::Acquire)
+    }
+
+    /// Switch to the next camera (Android: front <-> back;
+    /// desktop: next listed camera). Returns the new selector.
+    /// The video loop notices within one frame and reopens the
+    /// source; with one camera the choice does not change.
+    pub fn switch_camera(&self) -> u32 {
+        let current = self.camera_index.load(Ordering::Acquire);
+        #[cfg(target_os = "android")]
+        let next = if current == CAMERA_BACK_INDEX {
+            0
+        } else {
+            CAMERA_BACK_INDEX
+        };
+        #[cfg(not(target_os = "android"))]
+        let next = next_camera_index(current, crate::capture::list_cameras().len());
+        self.camera_index.store(next, Ordering::Release);
+        next
+    }
+
     // slice6: push the call core's media gate. While shut
     /// (hold, stepped away, reconnecting, not connected)
     /// mic and camera capture send nothing.
@@ -1078,6 +1135,8 @@ impl MediaPipeline {
         self.spawn_pli_pump(runtime, Arc::clone(&track));
         config.video_enabled = true;
         config.video_track = Some(track);
+        self.camera_index
+            .store(config.camera_index, Ordering::Release);
         self.set_camera_off(false);
         let pipeline = Arc::clone(self);
         let (width, height, fps) = config.video.capture_dimensions();
@@ -4285,6 +4344,9 @@ fn video_loop(
     });
     let mut source: Option<Box<dyn VideoCapture>> = None;
     let mut source_is_screen = false;
+    // Camera selector the open source was created with, so a
+    // live switch reopens the camera even without a screen flip.
+    let mut opened_camera_index: Option<u32> = None;
     // Rotation that makes the current source's frames upright
     // in portrait (phone sensor orientation; 0 for screen /
     // desktop). Read once per source open, applied per frame.
@@ -4321,6 +4383,7 @@ fn video_loop(
                 source.stop();
             }
             source_is_screen = false;
+            opened_camera_index = None;
             source_rotation_degrees = 0;
             screen_opened_at = None;
             screen_frames = 0;
@@ -4332,14 +4395,19 @@ fn video_loop(
             std::thread::sleep(std::time::Duration::from_millis(100));
             continue;
         }
+        let want_camera = pipeline.current_camera_index();
         let need_new_source = match source.as_ref() {
             None => true,
-            Some(_) => source_is_screen != want_screen,
+            Some(_) => {
+                source_is_screen != want_screen
+                    || (!want_screen && opened_camera_index != Some(want_camera))
+            }
         };
         if need_new_source {
             if let Some(mut old) = source.take() {
                 old.stop();
             }
+            opened_camera_index = None;
             if source_is_screen {
                 // A fresh source gets a fresh error state: the
                 // old share's failure does not follow the camera.
@@ -4366,7 +4434,18 @@ fn video_loop(
                     }),
                 }
             } else {
-                create_camera(config.camera_index) // slice7: selected camera
+                #[cfg(target_os = "android")]
+                {
+                    if want_camera == CAMERA_BACK_INDEX {
+                        create_camera_back()
+                    } else {
+                        create_camera(want_camera)
+                    }
+                }
+                #[cfg(not(target_os = "android"))]
+                {
+                    create_camera(want_camera) // slice7: selected camera
+                }
             };
             match opened.and_then(|mut opened| {
                 // `ScreenCaptureAdapter` forwards width/height away
@@ -4376,6 +4455,7 @@ fn video_loop(
                 Ok(opened) => {
                     source_rotation_degrees = opened.upright_rotation_degrees();
                     source = Some(opened);
+                    opened_camera_index = if want_screen { None } else { Some(want_camera) };
                     if want_screen {
                         screen_opened_at = Some(std::time::Instant::now());
                         screen_frames = 0;
@@ -5928,5 +6008,15 @@ mod tests {
             Some(80)
         );
         pipeline.stop();
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn camera_switch_cycles_only_with_multiple_cameras() {
+        assert_eq!(next_camera_index(0, 0), 0);
+        assert_eq!(next_camera_index(2, 1), 2);
+        assert_eq!(next_camera_index(0, 2), 1);
+        assert_eq!(next_camera_index(1, 2), 0);
+        assert_eq!(next_camera_index(9, 2), 0);
     }
 }

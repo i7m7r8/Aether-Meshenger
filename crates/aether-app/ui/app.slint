@@ -90,7 +90,7 @@
 
 import { Theme } from "theme.slint";
 import { S } from "strings.slint";
-import { Avatar, SeenTicks, TypingBubble, NodePill, CallButton, VolumeSlider, NavItem, ActionRow, BottomSheet, GestureArea, IconButton, ConnectivityBanner, QueueSummary, VerifiedBadge, ReactionChip, SectionHeader } from "components.slint"; // slice15 + slice11 dead-component wiring
+import { Avatar, SeenTicks, TypingBubble, NodePill, CallButton, CallAction, VolumeSlider, NavItem, ActionRow, BottomSheet, GestureArea, IconButton, ConnectivityBanner, QueueSummary, VerifiedBadge, ReactionChip, SectionHeader } from "components.slint"; // slice15 + slice11 dead-component wiring
 import { Icon } from "icons.slint";
 import { ListView } from "std-widgets.slint";
 
@@ -996,6 +996,11 @@ export component AppWindow inherits Window {
     // stage clean); the pill above the control bar expands it.
     // Reset on end-call so the next call starts collapsed too.
     property <bool> call-volume-open: false;
+    // Call overflow sheet (Signal-minimal stage, Jami-rich sheet)
+    // and the minimised-call state while messaging during a call.
+    property <bool> call-more-open: false;
+    property <string> call-more-view: "actions";
+    property <bool> call-minimized: false;
     // Group call roster (tile order, leg states) + dynamic
     // capacity line, set by Rust `sync_call_ui`; empty outside a
     // group call / invite.
@@ -1076,7 +1081,6 @@ export component AppWindow inherits Window {
     // slice6 completion: detach button follows the real
     // plan (exactly one joined remote), not joined-count.
     in-out property <bool> group-detachable: false;
-    in-out property <bool> add-people-open: false;
     // True on Android, where calls route through AudioManager
     // (`MODE_IN_COMMUNICATION` + speakerphone); false on
     // desktop, which has no AudioManager. `call-speakerphone`
@@ -1117,6 +1121,9 @@ export component AppWindow inherits Window {
     in-out property <string> call-duration: "";
     in-out property <string> call-peer-initial: "";
     in-out property <bool> call-video-swapped: false;
+    // Whether a second camera exists to switch to (Rust:
+    // `camera_switch_available`, set on every call sync).
+    in-out property <bool> call-camera-can-switch: false;
     in-out property <string> message-input: "";
     // Immediate media caption preview sheet (Rust
     // `media_caption_app`): a picked file is staged, never
@@ -2237,6 +2244,7 @@ export component AppWindow inherits Window {
     callback set-peer-volume(string, float);
     callback spatial-audio-changed(bool);
     callback toggle-camera();
+    callback switch-camera();
     callback toggle-screen-share();
     callback toggle-speakerphone();
     // slice12: pick an audio route / grant Bluetooth.
@@ -2769,7 +2777,10 @@ export component AppWindow inherits Window {
         } else if (confirm-delete-contact) {
             confirm-delete-contact = false;
         } else if (current-page == "call") {
-            if (call-volume-open) {
+            if (call-more-open) {
+                call-more-open = false;
+                call-more-view = "actions";
+            } else if (call-volume-open) {
                 call-volume-open = false;
             } else if (call-tools-open) {
                 call-tools-open = false;
@@ -9119,14 +9130,13 @@ export component AppWindow inherits Window {
                         // add-people move to a secondary row above the
                         // primary row (max 5 cells = 320px) and the sheet
                         // grows by one row so end-call never clips at 360px.
-                        property <bool> call-secondary-controls: !group-mode && (call-state-code == "connected" || call-state-code == "reconnecting");
                         property <length> filmstrip-h: group-mode ? 76px : 0px;
                         // Signal-clean failed state: controls +
                         // one short error line only. No
                         // diagnostics dump panel on the call
                         // screen.
-                        property <length> bottom-h: (call-error != "" ? (is-narrow ? 220px : 216px)
-                            : (is-android ? 152px : 128px)) + (call-secondary-controls ? 62px : 0px);
+                        property <length> bottom-h: call-error != "" ? (is-narrow ? 220px : 216px)
+                            : (is-android ? 152px : 128px);
                         // Status-bar-safe header height. Group
                         // calls get Signal's compact title bar
                         // (name + roster/state) over the grid.
@@ -9292,7 +9302,7 @@ export component AppWindow inherits Window {
                                 // (clock/battery overlay).
                                 padding-top: is-android ? 48px : 14px;
                                 padding-left: group-mode ? 16px : 20px;
-                                padding-right: group-mode ? 56px : 20px;
+                                padding-right: 56px;
                                 spacing: 2px;
                                 Text {
                                     text: call-peer;
@@ -9363,6 +9373,27 @@ export component AppWindow inherits Window {
                                 accessible-label: S.participant-volume;
                                 accessible-action-default => { call-volume-open = !call-volume-open; }
                                 clicked => { call-volume-open = !call-volume-open; }
+                            }
+                        }
+                        // 1:1 overflow: Signal keeps the stage to a
+                        // few round controls; the rest of the Jami
+                        // feature set (hold, step away, add people,
+                        // message, camera switch, volume, details)
+                        // lives in one clean sheet from here.
+                        if !group-mode && call-controls-live: Rectangle {
+                            x: parent.width - 52px;
+                            y: is-android ? 44px : 12px;
+                            width: 40px; height: 40px; border-radius: 20px;
+                            background: col-scrim;
+                            z: 45;
+                            Icon { name: "more-h"; size: 20px; tint: white; x: 10px; y: 10px; }
+                            TouchArea {
+                                x: (parent.width - self.width) / 2; width: Math.max(parent.width, 48px);
+                                y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
+                                accessible-role: button;
+                                accessible-label: S.more-actions;
+                                accessible-action-default => { call-more-open = !call-more-open; call-more-view = "actions"; }
+                                clicked => { call-more-open = !call-more-open; call-more-view = "actions"; }
                             }
                         }
                         // slice8: live route indicator pill.
@@ -9995,33 +10026,6 @@ export component AppWindow inherits Window {
                                 // Same callbacks as before; end call
                                 // stays visible even when the live
                                 // toggles are hidden (ringing/ended).
-                                if call-secondary-controls: HorizontalLayout {
-                                    alignment: center; spacing: 12px;
-                                    if !group-mode && call-state-code == "connected": CallButton {
-                                        icon: call-on-hold ? "play" : "pause";
-                                        label: call-on-hold ? S.resume-call : S.hold-call;
-                                        kind: call-on-hold ? "active" : "normal";
-                                        size: 56px;
-                                        show-label: false;
-                                        clicked => { root.toggle-hold(); }
-                                    }
-                                    if !group-mode && (call-state-code == "connected" || call-state-code == "reconnecting"): CallButton {
-                                        icon: call-stepped-away ? "play" : "clock";
-                                        label: call-stepped-away ? S.stepped-away-return : S.stepped-away;
-                                        kind: call-stepped-away ? "active" : "normal";
-                                        size: 56px;
-                                        show-label: false;
-                                        clicked => { root.toggle-stepped-away(); }
-                                    }
-                                    if !group-mode && call-state-code == "connected": CallButton {
-                                        icon: "users";
-                                        label: S.add-people;
-                                        kind: add-people-open ? "active" : "normal";
-                                        size: 56px;
-                                        show-label: false;
-                                        clicked => { add-people-open = !add-people-open; }
-                                    }
-                                }
                                 HorizontalLayout {
                                     alignment: space-evenly;
                                     // Signal 1:1 + group order:
@@ -10113,18 +10117,6 @@ export component AppWindow inherits Window {
                                 if media-change-waiting: Text { text: S.add-video-waiting; accessible-role: text; accessible-live-region: polite; font-size: 13px * Theme.font-scale; color: col-on-dark-2; width: parent.width; wrap: word-wrap; horizontal-alignment: center; }
                                 if call-stepped-away: Text { text: S.you-stepped-away; accessible-role: text; accessible-live-region: polite; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-on-dark-2; width: parent.width; wrap: word-wrap; horizontal-alignment: center; }
                                 if call-peer-stepped-away: Text { text: S.peer-stepped-away; accessible-role: text; accessible-live-region: polite; font-size: 13px * Theme.font-scale; font-weight: 600; color: col-on-dark-2; width: parent.width; wrap: word-wrap; horizontal-alignment: center; }
-                                if add-people-open && !group-mode: Flickable {
-                                    height: 160px;
-                                    content-height: contacts.length * 48px; // slice15
-                                    VerticalLayout {
-                                        width: parent.width;
-                                        for contact in contacts: Rectangle {
-                                            height: 48px; // slice15
-                                            Text { text: contact.name; font-size: 13px * Theme.font-scale; color: col-on-dark-2; vertical-alignment: center; overflow: elide; }
-                                            TouchArea { y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px); accessible-role: button; accessible-label: S.add-people + " " + contact.name; accessible-action-default => { add-people-open = false; root.escalate-with(contact.peer-id); } clicked => { add-people-open = false; root.escalate-with(contact.peer-id); } }
-                                        }
-                                    }
-                                }
                                 if call-peer-on-hold: Text {
                                     text: S.peer-on-hold;
                                     accessible-role: text;
@@ -10211,6 +10203,195 @@ export component AppWindow inherits Window {
                                         accessible-label: S.open-app-permissions;
                                         accessible-action-default => { root.open-app-permissions(); }
                                         clicked => { root.open-app-permissions(); }
+                                    }
+                                }
+                            }
+                        }
+                        // Call More sheet: one dark sheet over the stage.
+                        // Grid view: hold / step away / add people /
+                        // message / switch camera / volume / details.
+                        // Sub-views: people picker and call details.
+                        // Every action calls the same live callback as
+                        // before — nothing here is decorative.
+                        if call-more-open: Rectangle {
+                            x: 0px; y: 0px;
+                            width: parent.width;
+                            height: parent.height;
+                            z: 90;
+                            Rectangle {
+                                width: parent.width; height: parent.height;
+                                background: #000000; opacity: 0.6;
+                                TouchArea {
+                                    accessible-role: button; accessible-label: S.close;
+                                    accessible-action-default => { call-more-open = false; call-more-view = "actions"; }
+                                    clicked => { call-more-open = false; call-more-view = "actions"; }
+                                }
+                            }
+                            Rectangle {
+                                x: 0px;
+                                width: parent.width;
+                                height: call-more-view == "actions"
+                                    ? Math.min(parent.height * 0.9, is-android ? 424px : 404px)
+                                    : Math.min(parent.height * 0.86, 560px);
+                                y: parent.height - self.height;
+                                background: #1F1F26;
+                                border-top-left-radius: 24px;
+                                border-top-right-radius: 24px;
+                                clip: true;
+                                VerticalLayout {
+                                    padding-left: 16px; padding-right: 16px;
+                                    padding-top: 10px;
+                                    padding-bottom: is-android ? 28px : 16px;
+                                    spacing: 8px;
+                                    Rectangle { x: (parent.width - 36px) / 2; width: 36px; height: 4px; border-radius: 2px; background: #FFFFFF59; }
+                                    HorizontalLayout {
+                                        height: 44px; spacing: 8px; cross-axis-alignment: center;
+                                        if call-more-view != "actions": Rectangle {
+                                            width: 44px; height: 44px; border-radius: 22px; background: #FFFFFF1F;
+                                            Icon { name: "back"; size: 20px; tint: white; x: 12px; y: 12px; }
+                                            TouchArea {
+                                                accessible-role: button; accessible-label: S.back;
+                                                accessible-action-default => { call-more-view = "actions"; }
+                                                clicked => { call-more-view = "actions"; }
+                                            }
+                                        }
+                                        Text {
+                                            text: call-more-view == "people" ? S.add-people : call-more-view == "info" ? S.call-details : S.more-actions;
+                                            font-size: 17px * Theme.font-scale; font-weight: 700; color: white;
+                                            vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
+                                        }
+                                        Rectangle {
+                                            width: 44px; height: 44px; border-radius: 22px; background: #FFFFFF1F;
+                                            Icon { name: "close"; size: 18px; tint: white; x: 13px; y: 13px; }
+                                            TouchArea {
+                                                accessible-role: button; accessible-label: S.close;
+                                                accessible-action-default => { call-more-open = false; call-more-view = "actions"; }
+                                                clicked => { call-more-open = false; call-more-view = "actions"; }
+                                            }
+                                        }
+                                    }
+                                    if call-more-view == "actions": VerticalLayout {
+                                        spacing: 0px;
+                                        HorizontalLayout {
+                                            alignment: center; spacing: 4px;
+                                            if !group-mode && call-state-code == "connected": CallAction {
+                                                icon: call-on-hold ? "play" : "pause";
+                                                label: call-on-hold ? S.resume-call : S.hold-call;
+                                                active: call-on-hold;
+                                                clicked => { call-more-open = false; root.toggle-hold(); }
+                                            }
+                                            if !group-mode && (call-state-code == "connected" || call-state-code == "reconnecting"): CallAction {
+                                                icon: call-stepped-away ? "play" : "clock";
+                                                label: call-stepped-away ? S.stepped-away-return : S.stepped-away;
+                                                active: call-stepped-away;
+                                                clicked => { call-more-open = false; root.toggle-stepped-away(); }
+                                            }
+                                            if !group-mode && call-state-code == "connected": CallAction {
+                                                icon: "users";
+                                                label: S.add-people;
+                                                clicked => { call-more-view = "people"; }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            alignment: center; spacing: 4px;
+                                            if !group-mode && call-peer-id != "": CallAction {
+                                                icon: "chat";
+                                                label: S.message-verb;
+                                                clicked => { call-more-open = false; call-more-view = "actions"; call-minimized = true; root.history-open-chat(call-peer-id, ""); }
+                                            }
+                                            if call-is-video && !call-camera-off && call-camera-can-switch && call-controls-live: CallAction {
+                                                icon: "camera";
+                                                label: S.switch-camera;
+                                                clicked => { call-more-open = false; root.switch-camera(); }
+                                            }
+                                            if call-controls-live: CallAction {
+                                                icon: "speaker";
+                                                label: S.volume;
+                                                clicked => { call-more-open = false; call-more-view = "actions"; call-volume-open = true; }
+                                            }
+                                        }
+                                        HorizontalLayout {
+                                            alignment: center; spacing: 4px;
+                                            if call-controls-live: CallAction {
+                                                icon: "shield";
+                                                label: S.call-details;
+                                                clicked => { call-more-view = "info"; }
+                                            }
+                                        }
+                                    }
+                                    if call-more-view == "people": Flickable {
+                                        width: parent.width;
+                                        vertical-stretch: 1;
+                                        content-height: contacts.length * 52px;
+                                        VerticalLayout {
+                                            width: parent.width;
+                                            for contact in contacts: Rectangle {
+                                                height: 52px;
+                                                Text { text: contact.name; font-size: 14px * Theme.font-scale; color: white; vertical-alignment: center; overflow: elide; }
+                                                TouchArea {
+                                                    y: (parent.height - self.height) / 2; height: Math.max(parent.height, 48px);
+                                                    accessible-role: button; accessible-label: S.add-people + " " + contact.name;
+                                                    accessible-action-default => { call-more-open = false; call-more-view = "actions"; root.escalate-with(contact.peer-id); }
+                                                    clicked => { call-more-open = false; call-more-view = "actions"; root.escalate-with(contact.peer-id); }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if call-more-view == "info": Flickable {
+                                        width: parent.width;
+                                        vertical-stretch: 1;
+                                        content-height: 560px;
+                                        VerticalLayout {
+                                            width: parent.width;
+                                            spacing: 12px;
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                Text { text: S.call-info-connection; font-size: 11px * Theme.font-scale; font-weight: 600; color: #A0A0AB; }
+                                                Text { text: call-route-text != "" ? call-route-text : call-state-label; font-size: 14px * Theme.font-scale; color: white; wrap: word-wrap; }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                Text { text: S.call-info-duration; font-size: 11px * Theme.font-scale; font-weight: 600; color: #A0A0AB; }
+                                                Text { text: call-duration != "" ? call-duration : call-state-label; font-size: 14px * Theme.font-scale; color: white; wrap: word-wrap; }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                Text { text: S.call-info-media; font-size: 11px * Theme.font-scale; font-weight: 600; color: #A0A0AB; }
+                                                Text { text: call-video-status != "" ? call-video-status : (call-is-video ? S.video-call : S.audio-call); font-size: 14px * Theme.font-scale; color: white; wrap: word-wrap; }
+                                            }
+                                            VerticalLayout {
+                                                spacing: 2px;
+                                                Text { text: S.call-info-security; font-size: 11px * Theme.font-scale; font-weight: 600; color: #A0A0AB; }
+                                                HorizontalLayout {
+                                                    spacing: 6px; cross-axis-alignment: center;
+                                                    if call-security-text != "": Icon { name: call-security-code == "verified" || call-security-code == "group-e2e" ? "shield" : call-security-code == "unverified" || call-security-code == "group-partial" ? "alert" : "lock"; size: 15px; tint: #9FB6D9; }
+                                                    Text { text: call-security-text != "" ? call-security-text : "—"; font-size: 14px * Theme.font-scale; color: white; wrap: word-wrap; horizontal-stretch: 1; }
+                                                }
+                                            }
+                                            if call-coach-text != "": VerticalLayout {
+                                                spacing: 2px;
+                                                Text { text: S.call-info-quality; font-size: 11px * Theme.font-scale; font-weight: 600; color: #A0A0AB; }
+                                                HorizontalLayout {
+                                                    spacing: 8px; cross-axis-alignment: center;
+                                                    Rectangle {
+                                                        width: 10px; height: 10px; border-radius: 5px;
+                                                        background: call-coach-grade == "excellent" || call-coach-grade == "good" ? #2ECC71
+                                                            : call-coach-grade == "fair" ? #F5A623
+                                                            : call-coach-grade == "poor" ? #E74C3C : #A0A0AB;
+                                                    }
+                                                    Text { text: call-coach-text; font-size: 14px * Theme.font-scale; color: white; wrap: word-wrap; horizontal-stretch: 1; }
+                                                }
+                                            }
+                                            Rectangle {
+                                                height: 44px; border-radius: 22px; background: #FFFFFF1F;
+                                                Text { text: S.copy-diagnostics; font-size: 13px * Theme.font-scale; font-weight: 600; color: white; horizontal-alignment: center; vertical-alignment: center; }
+                                                TouchArea {
+                                                    accessible-role: button; accessible-label: S.copy-diagnostics;
+                                                    accessible-action-default => { root.copy-call-diagnostics(); }
+                                                    clicked => { root.copy-call-diagnostics(); }
+                                                }
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -15584,6 +15765,45 @@ export component AppWindow inherits Window {
             interval: 2500ms;
             running: true;
             triggered => { toast-text = ""; }
+        }
+    }
+    // Minimised live call: while the user reads or sends a message
+    // during a call, this pill stays on top and returns to the call
+    // screen. Cleared when the call leaves the live states.
+    Timer {
+        interval: 400ms;
+        running: call-minimized && !call-controls-live;
+        triggered => { call-minimized = false; }
+    }
+    Timer {
+        interval: 400ms;
+        running: call-more-open && !call-controls-live;
+        triggered => { call-more-open = false; call-more-view = "actions"; }
+    }
+    if call-minimized && call-controls-live && current-page != "call": Rectangle {
+        x: (root.width - self.width) / 2;
+        y: Theme.safe-top + 8px;
+        width: Math.min(root.width - 24px, 360px);
+        height: 48px;
+        border-radius: 24px;
+        background: col-accent;
+        z: 95;
+        drop-shadow-blur: 10px; drop-shadow-offset-y: 2px; drop-shadow-color: #00000055;
+        HorizontalLayout {
+            padding-left: 14px; padding-right: 14px; spacing: 10px;
+            cross-axis-alignment: center;
+            Icon { name: "phone"; size: 18px; tint: white; }
+            Text {
+                text: S.return-to-call + " · " + call-peer + (call-duration != "" ? " · " + call-duration : "");
+                font-size: 13px * Theme.font-scale; font-weight: 700; color: white;
+                vertical-alignment: center; horizontal-stretch: 1; overflow: elide;
+            }
+            Icon { name: "chevron-up"; size: 16px; tint: white; }
+        }
+        TouchArea {
+            accessible-role: button; accessible-label: S.return-to-call;
+            accessible-action-default => { current-page = "call"; call-minimized = false; }
+            clicked => { current-page = "call"; call-minimized = false; }
         }
     }
     if more-actions-for != "": BottomSheet {

@@ -369,6 +369,43 @@ export component CallButton inherits VerticalLayout {
 }
 
 
+// Call overflow sheet action: 48px round icon + short label
+// in a 3-column grid on the dark call More sheet. The whole
+// cell is the touch target; type comes from Theme.font-scale.
+export component CallAction inherits VerticalLayout {
+    in property <string> icon;
+    in property <string> label;
+    in property <bool> active: false;
+    callback clicked();
+    width: 104px;
+    height: 96px;
+    spacing: 6px;
+    accessible-role: button;
+    accessible-label: label;
+    accessible-action-default => { root.clicked(); }
+    HorizontalLayout {
+        alignment: center;
+        Rectangle {
+            width: 48px; height: 48px; border-radius: 24px;
+            background: active ? Theme.on-dark : #FFFFFF24;
+            Icon {
+                name: icon; size: 21px;
+                tint: active ? #1B1B1B : white;
+                x: (parent.width - self.width) / 2;
+                y: (parent.height - self.height) / 2;
+            }
+        }
+    }
+    Text {
+        text: label;
+        font-size: 11px * Theme.font-scale;
+        color: white;
+        horizontal-alignment: center;
+        wrap: word-wrap;
+    }
+    TouchArea { clicked => { root.clicked(); } }
+}
+
 // Per-peer call volume slider: 0.0 mute, 1.0 unity,
 // 2.0 boost. Drag or tap anywhere on the track; the
 // fill/thumb follow `value`, Rust applies the gain to

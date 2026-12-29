@@ -16062,6 +16062,14 @@ fn sync_call_diagnostics(app: &AppWindow, state: &AppState) {
     app.set_group_leg_diagnostics_text(SharedString::from(leg_text));
 }
 
+/// Whether a second camera exists to switch to. Enumerated
+/// once per process (camera lists do not change mid-run); an
+/// audio-only device reports false and hides the control.
+fn camera_switch_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| aether_media::list_cameras().len() > 1)
+}
+
 #[expect(clippy::too_many_lines)] // one cohesive flow; splitting hurts locality
 fn sync_call_ui(app: &AppWindow, state: &Arc<AppState>) {
     // white-default: the call surface is always black, so
@@ -16078,6 +16086,7 @@ fn sync_call_ui(app: &AppWindow, state: &Arc<AppState>) {
     // badge / Calls tab list) since the last sync.
     calls_app::sync_calls_badge(app, state);
     sync_call_diagnostics(app, state);
+    app.set_call_camera_can_switch(camera_switch_available());
     // Call-waiting banner: a second caller held over the
     // live call. Set on every sync so it can never go
     // stale; empty when nobody waits.
@@ -40082,6 +40091,35 @@ fn wire_calls(app: &AppWindow, state: &Arc<AppState>) {
         }
         if has_call {
             flush_renegotiation_queue(&state_clone); // slice6
+        }
+        if let Some(app) = weak.upgrade() {
+            sync_call_ui(&app, &state_clone);
+        }
+    });
+
+    // Live camera switch (Jami-style flip between front and
+    // back on Android, next camera on desktop). Only while a
+    // video call has its camera on; the pipeline reopens its
+    // capture source on the next frame.
+    let weak = app.as_weak();
+    let state_clone = state.clone();
+    app.on_switch_camera(move || {
+        let one_to_one_video = state_clone.call.lock().is_ok_and(|guard| {
+            guard.as_ref().is_some_and(|call| {
+                call.is_live() && call.media == MediaKind::Video && !call.camera_off
+            })
+        });
+        let group_video = group_call_app::group_call_ui_state(&state_clone).is_some_and(|group| {
+            group.kind == aether_media::GroupCallKind::Video && group.local_video_on
+        });
+        if !one_to_one_video && !group_video {
+            return;
+        }
+        if let Ok(pipeline) = state_clone.media_pipeline.lock()
+            && let Some(pipeline) = pipeline.as_ref()
+        {
+            let index = pipeline.switch_camera();
+            info!("camera switched: selector {index}");
         }
         if let Some(app) = weak.upgrade() {
             sync_call_ui(&app, &state_clone);
