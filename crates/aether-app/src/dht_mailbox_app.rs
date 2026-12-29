@@ -3191,14 +3191,14 @@ const CALL_SIGNAL_DEPOSIT_TTL_MILLIS: u64 = 60_000;
 /// payload hash, so offer retransmits deposit once. No-op
 /// with DHT off, no session, or no free manifest slot —
 /// the direct/relay retransmits keep running regardless.
-pub(crate) fn deposit_call_signal(state: &Arc<AppState>, peer_id: &str, payload: &[u8]) {
+pub(crate) fn deposit_call_signal(state: &Arc<AppState>, peer_id: &str, payload: &[u8]) -> bool {
     if !state.dht_enabled()
         || peer_id == state.local_peer_id
         || is_blocked(state, peer_id)
         || !state.session.has_session(peer_id)
         || !payload.starts_with(crate::SEALED_MEDIA_MAGIC.as_slice())
     {
-        return;
+        return false;
     }
     let mut material = b"aether call signal dht deposit v1".to_vec();
     material.extend_from_slice(peer_id.as_bytes());
@@ -3210,23 +3210,26 @@ pub(crate) fn deposit_call_signal(state: &Arc<AppState>, peer_id: &str, payload:
         *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).unwrap_or(0);
     }
     let message_id = Uuid::from_bytes(bytes);
-    if load_outbox(state).contains(message_id) {
-        return;
+    let book = load_outbox(state);
+    if book.contains(message_id) {
+        return true;
     }
+    if rendezvous_app::dht_client(state).is_none() {
+        return false;
+    }
+    let Some(slot) = book.free_slot_at(peer_id, now_millis()) else {
+        info!("dht mailbox slots full for {peer_id}; call signal not deposited");
+        wake_recipient(state, peer_id);
+        return false;
+    };
     let state = state.clone();
     let peer_id = peer_id.to_string();
     let payload = payload.to_vec();
     let runtime = state.runtime.handle().clone();
     runtime.spawn(async move {
-        let book = load_outbox(&state);
-        if book.contains(message_id) {
+        if load_outbox(&state).contains(message_id) {
             return;
         }
-        let Some(slot) = book.free_slot_at(&peer_id, now_millis()) else {
-            info!("dht mailbox slots full for {peer_id}; call signal not deposited");
-            wake_recipient(&state, &peer_id);
-            return;
-        };
         let Some(dht) = rendezvous_app::dht_client(&state) else {
             return;
         };
@@ -3250,6 +3253,7 @@ pub(crate) fn deposit_call_signal(state: &Arc<AppState>, peer_id: &str, payload:
             wake_recipient(&state, &peer_id);
         }
     });
+    true
 }
 
 /// Largest envelope deposit fetched from a peer who is not

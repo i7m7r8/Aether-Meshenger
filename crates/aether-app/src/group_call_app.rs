@@ -3588,9 +3588,7 @@ fn diag_begin_call(state: &AppState, call_id: Uuid, video: bool, roster_size: us
         .extra_settings
         .lock()
         .is_ok_and(|guard| guard.use_stun);
-    let turn_configured = prefs_snapshot
-        .as_ref()
-        .is_some_and(|stored| !stored.turn_url.trim().is_empty());
+    let turn_configured = prefs_snapshot.as_ref().is_some_and(crate::turn_configured);
     let always_relay = prefs_snapshot
         .as_ref()
         .is_some_and(|stored| stored.turn_relay_only);

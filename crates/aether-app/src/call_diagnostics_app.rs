@@ -403,18 +403,33 @@ impl CallDiag {
             ),
             FailureStage::IceNeverConnected => {
                 if self.remote_candidates.total() == 0 {
-                    (
-                        pick(
-                            bn,
-                            "They answered, but no network candidates arrived from their side.",
-                            "তারা উত্তর দিয়েছেন, কিন্তু তাদের দিক থেকে কোনো নেটওয়ার্ক ক্যান্ডিডেট আসেনি।",
-                        ),
-                        pick(
-                            bn,
-                            "Ask them to update the app and try again; a message first can warm up the route.",
-                            "তাকে অ্যাপ আপডেট করে আবার চেষ্টা করতে বলুন; আগে মেসেজ পাঠালে রুট তৈরি হতে পারে।",
-                        ),
-                    )
+                    if self.local_send_failed > 0 && self.local_candidates.total() > 0 {
+                        (
+                            pick(
+                                bn,
+                                "Your phone could not send its network candidates to them (local send failed).",
+                                "আপনার ফোন তাদের কাছে নেটওয়ার্ক ক্যান্ডিডেট পাঠাতে পারেনি (লোকাল সেন্ড ব্যর্থ)।",
+                            ),
+                            pick(
+                                bn,
+                                "Try again; a message first can warm up the route. If it keeps failing, check the network or add a TURN relay.",
+                                "আবার চেষ্টা করুন; আগে মেসেজ পাঠালে রুট তৈরি হতে পারে। বারবার ব্যর্থ হলে নেটওয়ার্ক দেখুন বা TURN রিলে যোগ করুন।",
+                            ),
+                        )
+                    } else {
+                        (
+                            pick(
+                                bn,
+                                "They answered, but no network candidates arrived from their side.",
+                                "তারা উত্তর দিয়েছেন, কিন্তু তাদের দিক থেকে কোনো নেটওয়ার্ক ক্যান্ডিডেট আসেনি।",
+                            ),
+                            pick(
+                                bn,
+                                "Ask them to update the app and try again; a message first can warm up the route.",
+                                "তাকে অ্যাপ আপডেট করে আবার চেষ্টা করতে বলুন; আগে মেসেজ পাঠালে রুট তৈরি হতে পারে।",
+                            ),
+                        )
+                    }
                 } else if !self.local_candidates.has_public_path()
                     && !self.remote_candidates.has_public_path()
                 {
@@ -1332,6 +1347,10 @@ mod tests {
         assert_eq!(candidate_kind(&cand("host")), "host");
         assert_eq!(candidate_kind(&cand("srflx")), "srflx");
         assert_eq!(candidate_kind(&cand("relay")), "relay");
+        assert_eq!(
+            candidate_kind("{\"candidate\":\"candidate:1 1 udp 123 192.168.0.5 5000 typ host\"}"),
+            "host"
+        );
         assert_eq!(candidate_kind("{}"), "unknown");
         assert_eq!(candidate_kind(""), "unknown");
     }
@@ -1357,6 +1376,17 @@ mod tests {
         diag.fail(FailureStage::IceNeverConnected, None, 45_000);
         let (cause, _) = diag.cause_and_next(false);
         assert!(cause.contains("no network candidates"), "{cause}");
+    }
+
+    #[test]
+    fn ice_never_connected_local_send_failure_blames_local_side() {
+        let mut diag = CallDiag::new(true, true, 0);
+        diag.note_local_candidate(&cand("srflx"));
+        diag.local_send_failed = 1;
+        diag.fail(FailureStage::IceNeverConnected, None, 45_000);
+        let (cause, next) = diag.cause_and_next(false);
+        assert!(cause.contains("could not send"), "{cause}");
+        assert!(next.contains("TURN"), "{next}");
     }
 
     #[test]

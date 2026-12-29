@@ -73,15 +73,34 @@ pub const DEFAULT_STUN_URLS: [&str; 3] = [
     "stun:stun1.l.google.com:19302",
 ];
 
-/// Default public TURN server (metered.ca openrelay) so calls
-/// can cross CGNAT / symmetric NAT out of the box without the
-/// user configuring their own relay. Credentials are public and
-/// rate-limited; replace for production privacy.
-pub const DEFAULT_TURN_URL: &str = "turn:openrelay.metered.ca:80";
+/// Retired public TURN endpoint (metered.ca openrelay). Metered
+/// retired the shared `openrelayproject` credentials, so this
+/// server no longer relays anything. Kept only so the app can
+/// recognise and clear the dead values older builds wrote.
+pub const RETIRED_DEFAULT_TURN_URL: &str = "turn:openrelay.metered.ca:80";
+/// Retired TURN username for [`RETIRED_DEFAULT_TURN_URL`].
+pub const RETIRED_DEFAULT_TURN_USERNAME: &str = "openrelayproject";
+/// Retired TURN credential for [`RETIRED_DEFAULT_TURN_URL`].
+pub const RETIRED_DEFAULT_TURN_CREDENTIAL: &str = "openrelayproject";
+
+/// No default TURN server. A public relay needs live credentials;
+/// the old openrelay default is dead, so calls use STUN (and the
+/// voluntary peer relay) unless the user configures a real TURN.
+pub const DEFAULT_TURN_URL: &str = "";
 /// Default TURN username for [`DEFAULT_TURN_URL`].
-pub const DEFAULT_TURN_USERNAME: &str = "openrelayproject";
+pub const DEFAULT_TURN_USERNAME: &str = "";
 /// Default TURN credential for [`DEFAULT_TURN_URL`].
-pub const DEFAULT_TURN_CREDENTIAL: &str = "openrelayproject";
+pub const DEFAULT_TURN_CREDENTIAL: &str = "";
+
+/// Whether these TURN values are the retired openrelay defaults
+/// written by older builds. Such a server can never gather a
+/// relay candidate and only delays ICE gathering.
+#[must_use]
+pub fn is_retired_default_turn(url: &str, username: &str, credential: &str) -> bool {
+    url.trim().eq_ignore_ascii_case(RETIRED_DEFAULT_TURN_URL)
+        && username.trim() == RETIRED_DEFAULT_TURN_USERNAME
+        && credential == RETIRED_DEFAULT_TURN_CREDENTIAL
+}
 
 /// A user-configured TURN server (relay). All three fields come
 /// from the encrypted settings store; an empty URL means "no
@@ -130,11 +149,7 @@ impl Default for IceConfig {
     fn default() -> Self {
         Self {
             stun_urls: DEFAULT_STUN_URLS.iter().map(ToString::to_string).collect(),
-            turn: TurnConfig {
-                url: DEFAULT_TURN_URL.to_string(),
-                username: DEFAULT_TURN_USERNAME.to_string(),
-                credential: DEFAULT_TURN_CREDENTIAL.into(),
-            },
+            turn: TurnConfig::default(),
             relay_only: false,
         }
     }
@@ -4047,10 +4062,9 @@ mod tests {
 
     #[test]
     fn ice_config_defaults_to_public_stun() {
-        // Production default: public STUN (two providers) plus a
-        // preconfigured public TURN (metered.ca openrelay) so
-        // calls gather srflx candidates and cross CGNAT with no
-        // setup. Not relay-only.
+        // Production default: public STUN (two providers) for
+        // srflx NAT discovery, no TURN (the old public openrelay
+        // is retired), not relay-only.
         let config = IceConfig::default();
         assert_eq!(
             config.stun_urls,
@@ -4059,10 +4073,10 @@ mod tests {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
         );
-        assert!(config.turn.is_configured());
+        assert!(!config.turn.is_configured());
         assert!(!config.use_relay_only());
         let servers = config.ice_servers();
-        assert_eq!(servers.len(), DEFAULT_STUN_URLS.len() + 1);
+        assert_eq!(servers.len(), DEFAULT_STUN_URLS.len());
         for (server, url) in servers.iter().zip(DEFAULT_STUN_URLS) {
             assert_eq!(server.urls, vec![url.to_string()]);
             assert_eq!(server.username, "");
@@ -4077,13 +4091,27 @@ mod tests {
     }
 
     #[test]
+    fn retired_openrelay_default_is_recognised() {
+        assert!(is_retired_default_turn(
+            RETIRED_DEFAULT_TURN_URL,
+            RETIRED_DEFAULT_TURN_USERNAME,
+            RETIRED_DEFAULT_TURN_CREDENTIAL
+        ));
+        assert!(!is_retired_default_turn(
+            "turn:turn.example.org:3478",
+            "ada",
+            "secret"
+        ));
+    }
+
+    #[test]
     fn ice_config_opt_in_stun_uses_public_stun() {
         // The legacy name resolves to the default public STUN
         // set (Google + Cloudflare), NAT discovery only.
         let config = IceConfig::with_opt_in_stun();
         assert_eq!(config, IceConfig::default());
         assert_eq!(config.stun_urls[0], OPT_IN_STUN_URL);
-        assert!(config.turn.is_configured());
+        assert!(!config.turn.is_configured());
         assert!(!config.use_relay_only());
     }
 

@@ -38,8 +38,6 @@ use aether_crypto::{
 #[cfg(target_os = "android")]
 use aether_media::ChannelScreenCapture;
 #[cfg(test)]
-use aether_media::webrtc::DEFAULT_TURN_URL;
-#[cfg(test)]
 use aether_media::webrtc::create_peer_connection;
 use aether_media::webrtc::{
     DEFAULT_STUN_URLS,
@@ -50,6 +48,7 @@ use aether_media::webrtc::{
     create_peer_connection_configured_with_transport,
     handle_answer,
     handle_ice_candidate,
+    is_retired_default_turn,
     rollback_local_offer, // slice6
     run_adaptive_loop,
 };
@@ -1646,11 +1645,10 @@ pub struct ExtraSettings {
     #[serde(default)]
     pub peer_relay_defaults_migrated: bool,
     /// One-time TURN-defaults migration marker (see
-    /// [`load_extra_settings`]); when unset, an install saved
-    /// before a default TURN server existed gets the public
-    /// relay (metered.ca openrelay) written into its settings
-    /// once. After that, an explicit empty TURN URL (user
-    /// opted out) is respected exactly.
+    /// [`load_extra_settings`]). Older builds seeded the
+    /// since-retired public openrelay TURN; the migration now
+    /// clears that dead default instead of adding one, and
+    /// never touches a user-configured TURN.
     #[serde(default)]
     pub turn_default_migrated: bool,
     /// When the last encrypted backup was exported (millis),
@@ -3981,23 +3979,23 @@ pub fn load_extra_settings(store: &Store, data_dir: &Path) -> anyhow::Result<Ext
         settings.use_exit_node = true;
         settings.mesh_exit_defaults_migrated = true;
     }
-    // TURN-defaults migration: a settings file saved before a
-    // default TURN server existed has no turn_* values (or empty
-    // ones carried by the old "off by default" policy). Write the
-    // public relay into the encrypted store once so calls cross
-    // CGNAT out of the box; the marker keeps a later explicit empty
-    // URL (opt-out) from being overwritten.
-    let pre_turn_default_file = !settings.turn_default_migrated;
-    if pre_turn_default_file {
-        if let Ok(mut stored) = store.settings() {
-            if stored.turn_url.trim().is_empty() {
-                stored.turn_url = "turn:openrelay.metered.ca:80".to_string();
-                stored.turn_username = "openrelayproject".to_string();
-                stored.turn_credential = "openrelayproject".into();
-                let _ = store.put_settings(&stored);
-            }
-        }
-        settings.turn_default_migrated = true;
+    // TURN-defaults migration: older builds seeded the public
+    // openrelay TURN, but metered.ca retired those shared
+    // credentials. Never seed it now, and clear it from any
+    // existing install that still carries the dead defaults.
+    // A user-configured TURN is left untouched.
+    settings.turn_default_migrated = true;
+    if let Ok(mut stored) = store.settings()
+        && is_retired_default_turn(
+            &stored.turn_url,
+            &stored.turn_username,
+            stored.turn_credential.expose_secret(),
+        )
+    {
+        stored.turn_url.clear();
+        stored.turn_username.clear();
+        stored.turn_credential = "".into();
+        let _ = store.put_settings(&stored);
     }
     // slice15 R4 legacy-choice migration, independently per
     // marker: a key absent from a stored file means that
@@ -15952,9 +15950,7 @@ fn diag_begin(state: &AppState, outgoing: bool, video: bool) {
         .extra_settings
         .lock()
         .is_ok_and(|guard| guard.use_stun);
-    diag.turn_configured = settings
-        .as_ref()
-        .is_some_and(|settings| !settings.turn_url.trim().is_empty());
+    diag.turn_configured = settings.as_ref().is_some_and(turn_configured);
     diag.always_relay = settings
         .as_ref()
         .is_some_and(|settings| settings.turn_relay_only);
@@ -16447,9 +16443,9 @@ fn sync_call_ui(app: &AppWindow, state: &Arc<AppState>) {
             && state.call_ice_connected.load(Ordering::SeqCst)
         {
             let settings = state.store.settings().ok();
-            let turn_forced = settings.as_ref().is_some_and(|settings| {
-                settings.turn_relay_only && !settings.turn_url.trim().is_empty()
-            });
+            let turn_forced = settings
+                .as_ref()
+                .is_some_and(|settings| settings.turn_relay_only && turn_configured(settings));
             if turn_forced {
                 ("turn", "Via TURN relay", "TURN রিলে দিয়ে")
             } else {
@@ -21144,6 +21140,19 @@ fn ensure_conversation(state: &AppState, conversation_id: &str, peer_id: &str) {
     });
 }
 
+/// Whether a TURN server is actually configured for media relay.
+/// The retired public openrelay default that older builds wrote
+/// cannot relay, so it does not count as configured.
+pub(crate) fn turn_configured(settings: &SettingsRecord) -> bool {
+    let url = settings.turn_url.trim();
+    !url.is_empty()
+        && !is_retired_default_turn(
+            url,
+            &settings.turn_username,
+            settings.turn_credential.expose_secret(),
+        )
+}
+
 /// ICE configuration from the settings: the default public
 /// STUN servers ([`DEFAULT_STUN_URLS`]) unless the user turned
 /// STUN off (`ExtraSettings::use_stun`, on by default) or
@@ -21187,14 +21196,14 @@ fn ice_config_from_settings(state: &AppState) -> IceConfig {
     } else {
         Vec::new()
     };
-    let turn = if settings.turn_url.trim().is_empty() {
-        TurnConfig::default()
-    } else {
+    let turn = if turn_configured(&settings) {
         TurnConfig {
             url: settings.turn_url.clone(),
             username: settings.turn_username.clone(),
             credential: settings.turn_credential.clone(),
         }
+    } else {
+        TurnConfig::default()
     };
     IceConfig {
         stun_urls,
@@ -23529,7 +23538,12 @@ pub(crate) async fn flush_early_ice_to(
     let mut applied = 0usize;
     for json in &candidates {
         match handle_ice_candidate(pc, json).await {
-            Ok(()) => applied += 1,
+            Ok(()) => {
+                applied += 1;
+                if !peer_id.starts_with("group:") {
+                    diag_with(state, |diag| diag.note_remote_candidate(json, false));
+                }
+            }
             Err(e) => warn!("held ICE candidate for {peer_id} not applied: {e}"),
         }
     }
@@ -40496,9 +40510,7 @@ fn call_readiness_with_busy(
         // A configured TURN server OR volunteer peer relay
         // satisfies always-relay: call media then rides a
         // consenting contact's relay session, no server.
-        turn_configured: settings
-            .as_ref()
-            .is_some_and(|settings| !settings.turn_url.trim().is_empty())
+        turn_configured: settings.as_ref().is_some_and(turn_configured)
             || relay_forward_app::consent(state).use_help,
         use_stun: state
             .extra_settings
@@ -40653,9 +40665,7 @@ pub(crate) fn group_call_readiness_with_busy(
         always_relay: settings
             .as_ref()
             .is_some_and(|settings| settings.turn_relay_only),
-        turn_configured: settings
-            .as_ref()
-            .is_some_and(|settings| !settings.turn_url.trim().is_empty()),
+        turn_configured: settings.as_ref().is_some_and(turn_configured),
         use_stun: state
             .extra_settings
             .lock()
@@ -41728,7 +41738,7 @@ fn signaling_fallback_delivery(state: &Arc<AppState>, peer_id: &str, bytes: &[u8
         info!("call signalling fallback: relay path started for {peer_id}");
     }
     if mailbox {
-        dht_mailbox_app::deposit_call_signal(state, peer_id, bytes);
+        let _ = dht_mailbox_app::deposit_call_signal(state, peer_id, bytes);
         wake_peer_for_call(state, peer_id);
     }
 }
@@ -42041,16 +42051,33 @@ fn spawn_ice_forwarder(
                             aether_p2p::DialIntent::User,
                         )
                         .await
-                        != SendOutcome::Sent
-                        && !relay_forward_app::send_signaling_via_relay(
-                            &state_task,
-                            &addr_task.id.to_string(),
-                            &bytes,
-                        )
+                        == SendOutcome::Sent
                     {
-                        warn!("ICE candidate to {} could not be delivered", addr_task.id);
-                        diag_with(&state_task, |diag| diag.local_send_failed += 1);
+                        return;
                     }
+                    let peer_id = addr_task.id.to_string();
+                    // Offer and answer always try both fallbacks on
+                    // an unconfirmed direct send; do the same for
+                    // ICE. A relay bind merely queued may still
+                    // never deliver, so the DHT mailbox copy is the
+                    // independent last resort. Without it a
+                    // hard-CGNAT call could answer through the
+                    // mailbox but never exchange a candidate.
+                    let relayed = relay_forward_app::send_signaling_via_relay(
+                        &state_task,
+                        &peer_id,
+                        &bytes,
+                    );
+                    let deposited =
+                        dht_mailbox_app::deposit_call_signal(&state_task, &peer_id, &bytes);
+                    if relayed || deposited {
+                        info!(
+                            "ICE candidate to {peer_id} sent via fallback (relay={relayed}, mailbox={deposited})"
+                        );
+                        return;
+                    }
+                    warn!("ICE candidate to {peer_id} could not be delivered");
+                    diag_with(&state_task, |diag| diag.local_send_failed += 1);
                 });
             }
         }
@@ -47235,9 +47262,9 @@ mod tests {
     fn default_path_contacts_no_central_server() {
         // 1. The default configs carry no central server: public
         // STUN on (discovery only), relay off — and DHT on (the
-        // distributed discovery network, not a server). A default
-        // public TURN relay (metered.ca openrelay) IS preconfigured
-        // so calls connect across CGNAT/symmetric NAT out of the box.
+        // distributed discovery network, not a server). No default
+        // TURN: the old public openrelay endpoint is retired, so a
+        // real relay is opt-in (or a voluntary peer relay).
         let ice = IceConfig::default();
         assert_eq!(
             ice.stun_urls,
@@ -47248,10 +47275,9 @@ mod tests {
             "default ICE config must name exactly the default public STUN servers"
         );
         assert!(
-            ice.turn.is_configured(),
-            "default ICE config must name the default public TURN relay"
+            !ice.turn.is_configured(),
+            "no default TURN: the old public openrelay endpoint is retired"
         );
-        assert_eq!(ice.turn.url, DEFAULT_TURN_URL,);
         let extra = ExtraSettings::default();
         assert!(extra.use_stun, "STUN must be on by default");
         assert!(extra.use_dht, "Nostr relay discovery must be on by default");
@@ -47266,9 +47292,9 @@ mod tests {
             !settings.use_n0_relay,
             "the n0 relay must be off by default"
         );
-        assert_eq!(
-            settings.turn_url, DEFAULT_TURN_URL,
-            "default TURN URL must be the preconfigured public relay, got {:?}",
+        assert!(
+            settings.turn_url.is_empty(),
+            "no default TURN URL must be seeded, got {:?}",
             settings.turn_url
         );
         // 2. The ICE config the app actually builds from default
@@ -47284,7 +47310,7 @@ mod tests {
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()
         );
-        assert!(ice.turn.is_configured());
+        assert!(!ice.turn.is_configured());
         // 3. The endpoint inventory of the default path names
         // exactly the nine DHT bootstrap routers plus the
         // runtime entries — and no central server — and each
