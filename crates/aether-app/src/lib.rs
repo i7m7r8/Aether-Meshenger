@@ -3984,7 +3984,18 @@ pub fn load_extra_settings(store: &Store, data_dir: &Path) -> anyhow::Result<Ext
     // credentials. Never seed it now, and clear it from any
     // existing install that still carries the dead defaults.
     // A user-configured TURN is left untouched.
+    let mut pre_turn_default_file = !settings.turn_default_migrated;
     settings.turn_default_migrated = true;
+    if is_retired_default_turn(
+        &settings.turn_url,
+        &settings.turn_username,
+        settings.turn_credential.expose_secret(),
+    ) {
+        settings.turn_url.clear();
+        settings.turn_username.clear();
+        settings.turn_credential = "".into();
+        pre_turn_default_file = true;
+    }
     if let Ok(mut stored) = store.settings()
         && is_retired_default_turn(
             &stored.turn_url,
@@ -3996,6 +4007,7 @@ pub fn load_extra_settings(store: &Store, data_dir: &Path) -> anyhow::Result<Ext
         stored.turn_username.clear();
         stored.turn_credential = "".into();
         let _ = store.put_settings(&stored);
+        pre_turn_default_file = true;
     }
     // slice15 R4 legacy-choice migration, independently per
     // marker: a key absent from a stored file means that
