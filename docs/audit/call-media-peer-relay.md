@@ -77,3 +77,36 @@ though messaging already had a volunteer peer-relay path
   deposit; group-call legs unchanged. Device proof owed: peer
   backgrounded and peer on separate CGNAT networks, audio +
   video, both directions.
+
+## 2026-12-29 device report: answer late, camera closed, relay deadlocked
+
+Diagnostics: both sides exchanged host+srflx (`turn_configured=false`),
+`stage=ice-never-connected`, answer arrived ~8 s late, incoming failed
+~20 s after answering, camera never opened.
+
+- **Media gate deadlock**: the pipeline opened capture only when the
+  call was already `Connected`. Relay media is what marks a hard-NAT
+  call connected, but the relay tap sits on encoded pipeline packets, so
+  no packet could exist before Connected and the relay could never make
+  it Connected. The gate now opens once the call is answered
+  (`Connecting` or `Connected`), so local preview starts during
+  Connecting and the relay tap can carry audio/video. Before answer,
+  hold, stepped-away and reconnecting it stays shut. Local preview is
+  refreshed during `Connecting` too.
+- **ICE forwarder held behind the signalling dial**: offer and answer
+  sends could block up to the 10 s dial timeout before `spawn_ice_forwarder`
+  ran, so candidates arrived after ICE had failed. Offers/answers are
+  now sealed, the ICE forwarder and relay tap start immediately, and the
+  send runs in the background.
+- **Fallback started only after the 10 s timeout**: relay + DHT mailbox
+  copies of offer/answer/ICE now start after 1.5 s unconfirmed, beside
+  the direct dial. Copies are deduped and replay-safe.
+- **ICE Failed killed relay calls**: with relay media flowing, a dead
+  ICE pair no longer fails the call; while still Connecting with a bound
+  relay session, the call waits for relay media instead of failing at
+  the first ICE Failed.
+- Camera not opening was the same gate: once answered, the camera opens
+  and the self-view refreshes while ICE/relay is still connecting.
+- Honest limit unchanged: without a live TURN server or an online
+  volunteer relay contact, hard/symmetric CGNAT on the mobile side still
+  has no media path. Device proof of the relay path is still owed.

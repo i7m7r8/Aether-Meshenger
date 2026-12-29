@@ -23322,27 +23322,26 @@ async fn answer_call_offer(
                 .to_string(),
         );
     };
-    match state
-        .send_envelope_async_outcome_with(
-            addr,
-            &answer_bytes,
-            aether_p2p::ChannelPurpose::CallSignalling, // slice2
-            aether_p2p::DialIntent::User,
-        )
-        .await
-    {
-        SendOutcome::Sent => info!("call answer delivered to {peer_id}"),
-        other => {
-            warn!(
-                "call answer to {peer_id} not delivered yet ({other:?}); retransmitting while connecting"
-            );
-            signaling_fallback_delivery(state, peer_id, &answer_bytes, true);
-        }
-    }
-    spawn_signaling_retransmit(state, addr.clone(), answer_bytes, false, None);
+    // Start ICE forwarding and the relay tap BEFORE the answer
+    // dial: the answer send can wait up to 10 s for a timeout
+    // on hard NAT, and holding candidates until then left ICE
+    // checking with nothing to pair against. The send itself
+    // runs in the background with an early relay/mailbox
+    // fallback (see `deliver_call_signal`).
     diag_with(state, |diag| diag.answer_millis = Some(now_millis()));
     spawn_ice_forwarder(state, signalling_rx, vec![addr.clone()]);
     relay_forward_app::arm_call_relay(state, peer_id);
+    spawn_signaling_retransmit(state, addr.clone(), answer_bytes.clone(), false, None);
+    {
+        let state_task = state.clone();
+        let addr_task = addr.clone();
+        let peer = peer_id.to_string();
+        state.runtime.spawn(async move {
+            let (outcome, fallback_ok) =
+                deliver_call_signal(&state_task, &addr_task, &answer_bytes, true).await;
+            info!("call answer to {peer} initial send: {outcome:?}, fallback={fallback_ok}");
+        });
+    }
     Ok(())
 }
 
@@ -24774,10 +24773,16 @@ fn call_media_gate_open(state: &AppState) -> bool {
     let Ok(group_guard) = state.group_call.lock() else {
         return false;
     };
+    // Capture opens once the call is answered (Connecting or
+    // Connected): the local preview works while ICE is still
+    // negotiating, and the volunteer relay tap gets encoded
+    // packets to carry when direct ICE cannot connect. Before
+    // answer / during hold / stepped-away / reconnect it stays
+    // shut.
     let one_to_one_flowing = call_guard
         .as_ref()
         .filter(|call| call.is_live())
-        .is_some_and(CallSession::media_flowing);
+        .is_some_and(CallSession::media_capture_allowed);
     let group_flowing = group_guard.local_capture_flowing();
     media_gate_verdict(one_to_one_flowing, group_flowing)
 }
@@ -29377,6 +29382,11 @@ async fn poll_call(
         && call_transport_snapshot_valid(state, &connected_snapshot, call)
         && call.mark_connected().is_ok()
     {
+        if relay_media_event {
+            // Relay media is flowing even if ICE is Dead / was
+            // Reconnecting: the relay path is the live transport.
+            let _ = call.mark_transport_live();
+        }
         info!("call with {} connected", call.peer_id);
         diag_with(state, |diag| {
             diag.connected_millis = Some(now_millis());
@@ -29446,7 +29456,18 @@ async fn poll_call(
             // still transport death; from anyone else it
             // is ignored entirely.
             let transport_owned = call_transport_snapshot_valid(state, &transport_snapshot, call);
-            match if transport_owned { transport_code } else { 0 } {
+            // Volunteer relay media is a live transport of its
+            // own: when it is carrying this call, a dead ICE
+            // candidate pair must not fail the call. Likewise,
+            // while still Connecting with a bound relay session,
+            // give the relay path the rest of the timeout window
+            // instead of failing at the first ICE Failed (~20 s).
+            let relay_carrying = state.call_relay_media_live.load(Ordering::SeqCst);
+            match if transport_owned && !relay_carrying {
+                transport_code
+            } else {
+                0
+            } {
                 1 => {
                     if call.mark_reconnecting(now) {
                         info!("call with {} reconnecting", call.peer_id);
@@ -29461,7 +29482,14 @@ async fn poll_call(
                     // the full timeout and record
                     // NoAnswer/Unavailable for a path the
                     // handler already declared dead.
-                    if call.fail_transport(CallCause::TransportLost) {
+                    if call.state == CallState::Connecting
+                        && relay_forward_app::call_relay_bound(state, &call.peer_id)
+                    {
+                        info!(
+                            "ICE failed while connecting to {}; peer relay is bound, waiting for relay media",
+                            call.peer_id
+                        );
+                    } else if call.fail_transport(CallCause::TransportLost) {
                         transport_failed_peer = Some((
                             call.peer_id.clone(),
                             aether_messaging::call_history::CallEndReason::TransportLost,
@@ -31143,7 +31171,17 @@ async fn housekeeping_task(state: Arc<AppState>, node: Arc<Node>, weak: Weak<App
             false
         };
         let call_connected = one_to_one_connected || group_connected;
-        let full_preview = call_connected
+        // Once answered, the media gate opens while ICE is still
+        // Connecting so the local camera preview works. Refresh
+        // that preview on the same 500 ms cadence instead of
+        // leaving the call screen black until ICE connects.
+        let local_capture_live = state
+            .media_pipeline
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|pipeline| pipeline.media_gate_open()))
+            .unwrap_or(false);
+        let full_preview = (call_connected || local_capture_live)
             && (remote_frame_arrived || now.saturating_sub(last_call_preview_millis) >= 500);
         // Ring/spotlight repaint between video refreshes so
         // audio-only group calls still pulse with voices.
@@ -41293,7 +41331,13 @@ fn send_call_offer(
         }
         *fork = Some(new_fork);
     }
-    let mut any_reachable = false;
+    // Seal every target first (this also primes the signalling
+    // book with the offer, so ICE candidates can seal), then
+    // start the ICE forwarder and send the offers in background
+    // tasks. Awaiting the offer dial before starting the
+    // forwarder delayed every candidate by up to the 10 s dial
+    // timeout on hard NAT.
+    let mut sealed: Vec<(String, iroh::EndpointAddr, Vec<u8>)> = Vec::new();
     for (device_id, addr) in targets {
         // Seal once and retransmit the identical bytes: a
         // re-sealed offer would mint a new call id and break
@@ -41314,35 +41358,9 @@ fn send_call_offer(
             }
             continue;
         };
-        let outcome =
-            state
-                .runtime
-                .block_on(state.send_envelope_async_outcome_with(
-                    addr,
-                    &bytes,
-                    aether_p2p::ChannelPurpose::CallSignalling,
-                    aether_p2p::DialIntent::User,
-                ) /* slice2 */);
-        if outcome != SendOutcome::Sent {
-            warn!(
-                "call offer to {peer_name} device {device_id} not delivered yet; retransmitting while ringing"
-            );
-            signaling_fallback_delivery(state, device_id, &bytes, true);
-        }
-        // A single dial failure is not proof the peer is
-        // gone (stale LAN address, NAT rebind, app waking):
-        // keep retransmitting with address refresh until
-        // the call is answered, ends, or ring-times-out.
-        spawn_signaling_retransmit(
-            state,
-            addr.clone(),
-            bytes,
-            true,
-            Some(CallSignaling::Offer(offer.clone())),
-        );
-        any_reachable = true;
+        sealed.push((device_id.clone(), addr.clone(), bytes));
     }
-    if !any_reachable {
+    if sealed.is_empty() {
         warn!("call offer to {peer_name} could not be delivered to any device");
         diag_fail(
             state,
@@ -41367,6 +41385,34 @@ fn send_call_offer(
         signalling_rx,
         targets.iter().map(|(_, addr)| addr.clone()).collect(),
     );
+    for (device_id, addr, bytes) in sealed {
+        // Direct dial + early relay/mailbox fallback in the
+        // background; the caller's UI and ICE forwarding are
+        // never blocked on an unreachable direct address.
+        let state_task = state.clone();
+        let addr_task = addr.clone();
+        let bytes_task = bytes.clone();
+        state.runtime.spawn(async move {
+            let (outcome, fallback_ok) =
+                deliver_call_signal(&state_task, &addr_task, &bytes_task, true).await;
+            if outcome != SendOutcome::Sent && !fallback_ok {
+                warn!(
+                    "call offer to device {device_id} not delivered yet; retransmitting while ringing"
+                );
+            }
+        });
+        // A single dial failure is not proof the peer is
+        // gone (stale LAN address, NAT rebind, app waking):
+        // keep retransmitting with address refresh until
+        // the call is answered, ends, or ring-times-out.
+        spawn_signaling_retransmit(
+            state,
+            addr,
+            bytes,
+            true,
+            Some(CallSignaling::Offer(offer.clone())),
+        );
+    }
     Ok(())
 }
 
@@ -41745,6 +41791,68 @@ fn signaling_fallback_delivery(state: &Arc<AppState>, peer_id: &str, bytes: &[u8
     }
 }
 
+/// How long a call-signalling direct dial may stay unconfirmed
+/// before the relay + DHT-mailbox copy also starts. The direct
+/// dial itself can take up to 10 s to time out; waiting that
+/// long made an answer reach a hard-NAT peer ~8-10 s late, by
+/// which time ICE had already failed. Fallback copies are
+/// deduped and replay-safe, so starting early is harmless on a
+/// healthy direct path.
+const CALL_SIGNAL_FALLBACK_DELAY: std::time::Duration = std::time::Duration::from_millis(1_500);
+
+/// Relay + DHT-mailbox fallback for one sealed frame. Returns
+/// whether either path accepted a copy.
+fn call_signal_fallback(state: &Arc<AppState>, peer_id: &str, bytes: &[u8], wake: bool) -> bool {
+    let relayed = relay_forward_app::send_signaling_via_relay(state, peer_id, bytes);
+    let deposited = dht_mailbox_app::deposit_call_signal(state, peer_id, bytes);
+    if wake && deposited {
+        wake_peer_for_call(state, peer_id);
+    }
+    relayed || deposited
+}
+
+/// Deliver one sealed call-signalling frame (offer / answer /
+/// ICE): direct dial first, with the relay + DHT-mailbox copy
+/// starting after [`CALL_SIGNAL_FALLBACK_DELAY`] if the direct
+/// send is still unconfirmed. Returns the direct outcome and
+/// whether a fallback path accepted a copy.
+async fn deliver_call_signal(
+    state: &Arc<AppState>,
+    addr: &iroh::EndpointAddr,
+    bytes: &[u8],
+    wake: bool,
+) -> (SendOutcome, bool) {
+    let peer_id = addr.id.to_string();
+    let send = state.send_envelope_async_outcome_with(
+        addr,
+        bytes,
+        aether_p2p::ChannelPurpose::CallSignalling,
+        aether_p2p::DialIntent::User,
+    );
+    tokio::pin!(send);
+    let delay = tokio::time::sleep(CALL_SIGNAL_FALLBACK_DELAY);
+    tokio::pin!(delay);
+    let mut fallback_ok = false;
+    let mut fallback_done = false;
+    let outcome = loop {
+        tokio::select! {
+            outcome = &mut send => break outcome,
+            () = &mut delay, if !fallback_done => {
+                fallback_done = true;
+                fallback_ok = call_signal_fallback(state, &peer_id, bytes, wake);
+                info!(
+                    "call signal to {peer_id} unconfirmed after {} ms; fallback={fallback_ok}",
+                    CALL_SIGNAL_FALLBACK_DELAY.as_millis()
+                );
+            }
+        }
+    };
+    if outcome != SendOutcome::Sent && !fallback_done {
+        fallback_ok = call_signal_fallback(state, &peer_id, bytes, wake);
+    }
+    (outcome, fallback_ok)
+}
+
 /// Send one signalling message to a peer over P2P as JSON.
 fn send_signaling(state: &AppState, addr: &iroh::EndpointAddr, signal: &CallSignaling) {
     let _ = send_signaling_outcome(state, addr, signal);
@@ -41944,27 +42052,16 @@ fn spawn_signaling_retransmit(
                     .map(|hash| *hash);
                 signaling_fallback_delivery(&state, &peer_id, &bytes, true);
             }
-            let outcome = state
-                .send_envelope_async_outcome_with(
-                    &addr,
-                    &bytes,
-                    aether_p2p::ChannelPurpose::CallSignalling,
-                    aether_p2p::DialIntent::Background,
-                ) /* slice2 */
-                .await;
+            // Direct retransmit + early relay/mailbox fallback
+            // (all deduped/throttled inside) — a peer that was
+            // asleep or behind hard CGNAT at dial time is
+            // reached as soon as any path opens, inside the
+            // ring window.
+            let (outcome, fallback_ok) = deliver_call_signal(&state, &addr, &bytes, true).await;
             info!(
-                "call {} retransmit {attempt} to {peer_id}: {outcome:?}",
+                "call {} retransmit {attempt} to {peer_id}: {outcome:?} (fallback={fallback_ok})",
                 if offer { "offer" } else { "answer" }
             );
-            if outcome != SendOutcome::Sent {
-                // Direct still unconfirmed: relay bind/queue
-                // + DHT mailbox deposit + wake ping, every
-                // attempt (all deduped/throttled inside) —
-                // a peer that was asleep or behind hard
-                // CGNAT at dial time is reached as soon as
-                // any path opens, inside the ring window.
-                signaling_fallback_delivery(&state, &peer_id, &bytes, true);
-            }
             if outcome == SendOutcome::NodeGone {
                 return;
             }
@@ -42045,39 +42142,16 @@ fn spawn_ice_forwarder(
                 let state_task = state.clone();
                 let addr_task = addr.clone();
                 tokio::spawn(async move {
-                    if state_task
-                        .send_envelope_async_outcome_with(
-                            &addr_task,
-                            &bytes,
-                            aether_p2p::ChannelPurpose::CallSignalling,
-                            aether_p2p::DialIntent::User,
-                        )
-                        .await
-                        == SendOutcome::Sent
-                    {
+                    // Direct first, relay + DHT-mailbox fallback
+                    // after 1.5 s unconfirmed (not after the full
+                    // 10 s dial timeout): a hard-NAT candidate must
+                    // arrive while ICE is still checking.
+                    let (outcome, fallback_ok) =
+                        deliver_call_signal(&state_task, &addr_task, &bytes, false).await;
+                    if outcome == SendOutcome::Sent || fallback_ok {
                         return;
                     }
                     let peer_id = addr_task.id.to_string();
-                    // Offer and answer always try both fallbacks on
-                    // an unconfirmed direct send; do the same for
-                    // ICE. A relay bind merely queued may still
-                    // never deliver, so the DHT mailbox copy is the
-                    // independent last resort. Without it a
-                    // hard-CGNAT call could answer through the
-                    // mailbox but never exchange a candidate.
-                    let relayed = relay_forward_app::send_signaling_via_relay(
-                        &state_task,
-                        &peer_id,
-                        &bytes,
-                    );
-                    let deposited =
-                        dht_mailbox_app::deposit_call_signal(&state_task, &peer_id, &bytes);
-                    if relayed || deposited {
-                        info!(
-                            "ICE candidate to {peer_id} sent via fallback (relay={relayed}, mailbox={deposited})"
-                        );
-                        return;
-                    }
                     warn!("ICE candidate to {peer_id} could not be delivered");
                     diag_with(&state_task, |diag| diag.local_send_failed += 1);
                 });
@@ -46361,6 +46435,25 @@ mod tests {
     // when stepped away / no session. Before the fix it
     // computed from the 1:1 session alone, so group
     // mic/camera sent nothing.
+    #[test]
+    fn call_media_gate_opens_on_answer_before_ice_connects() {
+        let dir = temp_dir();
+        let state = test_state(dir.path());
+        let mut call = CallSession::outgoing("peer-a".to_string(), MediaKind::Video);
+        *state.call.lock().unwrap() = Some(call.clone());
+        assert!(!call_media_gate_open(&state), "unanswered dial stays shut");
+        call.mark_answered();
+        *state.call.lock().unwrap() = Some(call);
+        assert!(
+            call_media_gate_open(&state),
+            "answered/connecting must open capture for preview and peer relay"
+        );
+        // An incoming ring that has not been accepted stays shut.
+        let ring = CallSession::incoming("peer-b".to_string(), MediaKind::Video);
+        *state.call.lock().unwrap() = Some(ring);
+        assert!(!call_media_gate_open(&state), "unaccepted ring stays shut");
+    }
+
     #[test]
     fn slice6_compile_fix_group_gate_poll() {
         let dir = temp_dir();

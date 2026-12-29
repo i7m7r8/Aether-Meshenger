@@ -1270,6 +1270,25 @@ impl CallSession {
             && self.transport == TransportState::Live
     }
 
+    /// Whether local capture (camera preview + encoded media)
+    /// may run right now. This is wider than [`Self::media_flowing`]:
+    /// once the call is answered, capture opens while ICE is
+    /// still Connecting, so the user sees their own preview
+    /// during "Connecting" and the volunteer relay has packets
+    /// to carry when direct ICE is blocked by hard NAT. Before
+    /// the answer (ringing / dialling) and while hold,
+    /// stepped-away or reconnecting, it stays shut.
+    #[must_use]
+    pub fn media_capture_allowed(&self) -> bool {
+        self.media_flowing()
+            || (self.state == CallState::Connecting
+                && self.answered
+                && self.active
+                && !self.on_hold
+                && !self.peer_on_hold
+                && self.transport == TransportState::Live)
+    }
+
     /// Toggle mute (no-op once the call is terminal, so a
     /// late UI tap cannot mutate a finished session).
     pub fn toggle_mute(&mut self) {
@@ -1566,6 +1585,35 @@ mod tests {
         let mut media_dead = connected_audio();
         assert!(media_dead.fail_transport(CallCause::MediaError));
         assert_eq!(media_dead.cause.map(CallCause::code), Some("merror"));
+    }
+
+    #[test]
+    fn media_capture_opens_on_answer_before_ice_connects() {
+        // Outgoing dial / ringing: capture stays shut.
+        let mut call = CallSession::outgoing("peer".into(), MediaKind::Video);
+        assert!(!call.media_capture_allowed());
+        // Answered, ICE still Connecting: capture opens so the
+        // local preview and the volunteer relay get media.
+        call.mark_answered();
+        assert_eq!(call.state, CallState::Connecting);
+        assert!(!call.media_flowing());
+        assert!(call.media_capture_allowed());
+        // Incoming ring (not yet accepted) stays shut.
+        let ring = CallSession::incoming("peer".into(), MediaKind::Video);
+        assert_eq!(ring.state, CallState::Ringing);
+        assert!(!ring.media_capture_allowed());
+        // Connected stays open; hold / reconnecting / stepped
+        // away shut it like the flowing gate.
+        assert!(call.mark_connected().is_ok());
+        assert!(call.media_capture_allowed());
+        assert!(call.mark_reconnecting(10_000));
+        assert!(!call.media_capture_allowed());
+        assert!(call.mark_transport_live());
+        assert!(call.set_hold(true));
+        assert!(!call.media_capture_allowed());
+        assert!(call.set_hold(false));
+        assert!(call.set_active(false));
+        assert!(!call.media_capture_allowed());
     }
 
     #[test]
