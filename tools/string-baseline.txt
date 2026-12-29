@@ -202,6 +202,7 @@ call-busy
 call-connected
 call-connecting
 call-declined
+call-details
 call-devices-heading
 call-diagnostics-title
 call-ended
@@ -209,6 +210,11 @@ call-export-note
 call-failed
 call-history
 call-idle
+call-info-connection
+call-info-duration
+call-info-media
+call-info-quality
+call-info-security
 call-reconnecting
 call-ringing
 call-search-hint
@@ -844,6 +850,7 @@ restart-required-note
 restore-drill
 restore-drill-note
 resume-call
+return-to-call
 ring-timeout
 ringtone-label
 ringtone-silent
@@ -1039,6 +1046,7 @@ strip-media-metadata
 strip-media-metadata-note
 stun-google
 stun-note
+switch-camera
 tap-to-add
 test-notification
 test-notification-note
