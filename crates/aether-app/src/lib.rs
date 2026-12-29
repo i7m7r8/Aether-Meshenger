@@ -3986,16 +3986,6 @@ pub fn load_extra_settings(store: &Store, data_dir: &Path) -> anyhow::Result<Ext
     // A user-configured TURN is left untouched.
     let mut pre_turn_default_file = !settings.turn_default_migrated;
     settings.turn_default_migrated = true;
-    if is_retired_default_turn(
-        &settings.turn_url,
-        &settings.turn_username,
-        settings.turn_credential.expose_secret(),
-    ) {
-        settings.turn_url.clear();
-        settings.turn_username.clear();
-        settings.turn_credential = "".into();
-        pre_turn_default_file = true;
-    }
     if let Ok(mut stored) = store.settings()
         && is_retired_default_turn(
             &stored.turn_url,
